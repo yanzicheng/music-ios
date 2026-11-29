@@ -73,6 +73,11 @@
   var failCount = {}    // key -> 连续失败次数
   var skipStreak = 0    // 连续自动跳过次数（防死循环）
 
+  /* v65（拖动快进卡顿 / 歌词错位）：seek 保护窗口 + 独立播放时钟 */
+  var seekGuard = { target: 0, until: 0 }   // until > now 期间忽略"旧位置"的 timeupdate
+  var clockTimer = 0
+  var lastClockAt = 0
+
   function on(name, fn) {
     (handlers[name] || (handlers[name] = [])).push(fn)
   }
@@ -161,6 +166,49 @@
     bgEl.setAttribute('playsinline', 'playsinline')
     bindAudioEl(bgEl)
     return bgEl
+  }
+
+  /* 当前"真正出声"的元素：后台直出期间是 bgEl，回前台是主元素 audio */
+  function audibleEl() {
+    if (bgMode && bgEl) return bgEl
+    if (liveEl && !liveEl.paused && !liveEl.ended) return liveEl
+    if (bgEl && !bgEl.paused && !bgEl.ended) return bgEl
+    return liveEl
+  }
+
+  /* 权威播放时间（秒）：只信真正出声元素的 currentTime，不回落到"可能过期"的状态缓存 */
+  function audibleTime() {
+    var el = audibleEl()
+    var t = el ? el.currentTime : NaN
+    if (isFinite(t) && t >= 0) return t
+    if (isFinite(S.currentTime) && S.currentTime >= 0) return S.currentTime
+    return 0
+  }
+
+  /* v65（歌词跟不上 / 逐渐错位）：timeupdate 只有约 4Hz，靠它推进歌词天然滞后，
+     且它会被内核节流（低电量、后台切换、缓冲中直接不派发），越积越偏。
+     这里起一个独立 200ms 时钟直接读出声元素的 currentTime：刷新进度 + 推进歌词行，
+     timeupdate 退化为兜底（元素事件缺失时仍能保证状态不冻住）。 */
+  function clockTick() {
+    var el = audibleEl()
+    if (!el) return
+    var t = el.currentTime
+    if (!isFinite(t) || t < 0) return
+    var now = Date.now()
+    lastClockAt = now
+    /* seek 尚未落地时 currentTime 仍是旧位置：这段时间不许覆盖目标位置，否则进度条回弹 */
+    if (seekGuard.until > now && Math.abs(t - seekGuard.target) > 0.6) return
+    var prev = S.currentTime
+    S.currentTime = t
+    if (!S.duration) syncDuration(el)
+    if (Math.abs(t - prev) >= 0.2) emit('progress')
+    syncLyricIndex()
+  }
+
+  function startClock() {
+    if (clockTimer) return
+    try { clockTimer = setInterval(clockTick, 200) } catch (e) { clockTimer = 0 }
+    clockTick()
   }
 
   /* 把当前音源与播放位置搬到目标元素（不重建音频图、不动音质/缓存逻辑）。
@@ -796,12 +844,22 @@
   }
 
   function seek(sec) {
-    var d = S.duration || liveEl.duration || 0
+    var el = audibleEl() || liveEl
+    var d = S.duration || (el && el.duration) || 0
     if (!d || !isFinite(d)) return
     var t = Math.max(0, Math.min(d, Number(sec) || 0))
-    try { liveEl.currentTime = t } catch (e) { return }
+    /* v65（拖动快进卡顿）：seek 保护窗口。松手后内核要重新发 Range 请求再解码，
+       这段等待里 timeupdate / currentTime 仍会报旧位置；不拦住的话进度条会被拽回去、
+       歌词也按旧位置重算 —— 观感就是"拖了没反应/又弹回来"。只在元素未就绪时走 armSeek 补位，
+       已就绪就直接写 currentTime，不重建节点、不动 src、不动音频图。 */
+    seekGuard.target = t
+    seekGuard.until = Date.now() + 1500
+    armSeek(el, t)
     S.currentTime = t
+    /* 行号按新位置重算，避免沿用拖动前的高亮行（否则要等下一次事件才纠正） */
+    S.lyricIndex = -1
     emit('progress')
+    syncLyricIndex()
   }
 
   function setQuality(q) {
@@ -845,7 +903,9 @@
     /* 行切换与逐字填充共用同一提前量（来自 app.js 的 LYRIC_SYNC.lead），
        保证「高亮切行」与「填字推进」严格同步，不再各自偏移 */
     var lead = (typeof window !== 'undefined' && typeof window.__LYRIC_LEAD === 'number') ? window.__LYRIC_LEAD : 0.12
-    var t = S.currentTime + lead
+    /* v65：基准时间取"真正出声元素"的 currentTime（后台时是直出元素），
+       不再使用 S.currentTime —— 后者只在 timeupdate 时刷新，本身就滞后。 */
+    var t = audibleTime() + lead
     var idx = -1
     var lo = 0
     var hi = list.length - 1
@@ -926,7 +986,10 @@
     })
     el.addEventListener('timeupdate', function () {
       if (el !== liveEl) return
-      S.currentTime = el.currentTime || 0
+      var t = el.currentTime || 0
+      /* v65：seek 未落地前上报的是旧位置，丢掉，别把进度和歌词拽回去 */
+      if (seekGuard.until > Date.now() && Math.abs(t - seekGuard.target) > 0.6) return
+      S.currentTime = t
       if (!S.duration) syncDuration(el)
       emit('progress')
       syncLyricIndex()
@@ -952,6 +1015,8 @@
     })
     el.addEventListener('playing', function () {
       if (el !== liveEl) return
+      /* v65：真正恢复出声说明 seek 已完成，解除保护窗口 */
+      seekGuard.until = 0
       S.loading = false
       S.booting = false
       S.playing = true
@@ -964,8 +1029,11 @@
     })
     el.addEventListener('seeked', function () {
       if (el !== liveEl) return
+      /* v65：seek 已落地，解除保护窗口并立即按新位置刷一次进度与歌词 */
+      seekGuard.until = 0
       S.currentTime = el.currentTime || 0
       emit('progress')
+      syncLyricIndex()
     })
     el.addEventListener('ended', function () {
       if (el !== liveEl) return
@@ -998,6 +1066,8 @@
   }
   bindAudioEl(audio)
   bindBackgroundSwitch()
+  /* v65：常驻高频时钟（200ms），进度与歌词不再依赖 4Hz 的 timeupdate */
+  startClock()
 
   window.Player = {
     on: on,
@@ -1009,6 +1079,25 @@
     get audio() { return audio },
     /* v64：当前真正在播的元素（前台=音效链主元素 audio，后台=直出元素），UI 取进度只看这个 */
     get el() { return liveEl },
+    /* v65：歌词/进度直接向这里取时间，绕开 4Hz timeupdate 的滞后 */
+    now: audibleTime,
+    get audibleEl() { return audibleEl() },
+    /* v65：歌词不同步的自检口径（真机上用 console 调 Player.lyricDiag() 一眼看出卡在哪层） */
+    lyricDiag: function () {
+      var el = audibleEl()
+      return {
+        source: el === bgEl ? 'bg' : (el === audio ? 'main' : 'none'),
+        elTime: el ? (el.currentTime || 0) : 0,
+        stateTime: S.currentTime,
+        drift: el ? Math.round(((el.currentTime || 0) - S.currentTime) * 1000) / 1000 : 0,
+        duration: S.duration,
+        lyricIndex: S.lyricIndex,
+        lyricLines: S.lyric.length,
+        lead: (typeof window !== 'undefined' && typeof window.__LYRIC_LEAD === 'number') ? window.__LYRIC_LEAD : 0.12,
+        bgMode: bgMode,
+        clockAgeMs: lastClockAt ? (Date.now() - lastClockAt) : -1,
+      }
+    },
     setQueue: setQueue,
     playList: playList,
     warm: warm,

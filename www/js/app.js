@@ -2887,7 +2887,9 @@
     if (!list.length) return
     var box = $('#lyricList')
     if (!box || !box.childElementCount) return
-    var t = (typeof tOverride === 'number' ? tOverride : (st.currentTime || 0)) + LYRIC_SYNC.lead
+    /* v65：兜底时间戳也直接问播放器要"真正出声元素"的 currentTime，
+       st.currentTime 只有 200ms 时钟刷新过一次，担得起兜底但担不起基准 */
+    var t = (typeof tOverride === 'number' ? tOverride : ((window.Player && Player.now) ? Player.now() : (st.currentTime || 0))) + LYRIC_SYNC.lead
     var idx = -1
     for (var i = 0; i < list.length; i++) {
       if ((list[i].t || 0) <= t) idx = i
@@ -2963,7 +2965,9 @@
     if (!list.length) return
     var box = $('#swipeLyricBox')
     if (!box || !box.childElementCount) return
-    var t = (typeof tOverride === 'number' ? tOverride : (st.currentTime || 0)) + LYRIC_SYNC.lead
+    /* v65：兜底时间戳也直接问播放器要"真正出声元素"的 currentTime，
+       st.currentTime 只有 200ms 时钟刷新过一次，担得起兜底但担不起基准 */
+    var t = (typeof tOverride === 'number' ? tOverride : ((window.Player && Player.now) ? Player.now() : (st.currentTime || 0))) + LYRIC_SYNC.lead
     var idx = -1
     for (var i = 0; i < list.length; i++) {
       if ((list[i].t || 0) <= t) idx = i
@@ -3012,7 +3016,8 @@
     var pl = $('#player')
     var onPlayer = !!(pl && pl.classList.contains('open'))
     if (!onPlayer && !onSwipe) return
-    var a = Player.el || Player.audio
+    /* v65：取"真正出声"的元素（后台直出时是 bgEl，回前台是 liveEl），歌词不再读错元素 */
+    var a = Player.audibleEl || Player.el || Player.audio
     if (!a || a.paused || !isFinite(a.currentTime)) return
     if (onPlayer) syncKaraoke(Player.state, a.currentTime)
     /* v5.7：翻页动画期间不推进逐字跟唱——纸页正在转，歌词被盖住看不见，

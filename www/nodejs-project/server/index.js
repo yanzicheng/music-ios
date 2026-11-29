@@ -13,8 +13,11 @@ const { URL } = require('node:url')
 
 /* v55（真机问题 5/6：歌曲加载慢）：每首歌都新建 TLS 连接，真机上握手要 300~800ms，
    命中代理后首字节更慢。这里给上游音源复用 keep-alive 连接池，第二首起省掉握手。 */
-const HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 6, keepAliveMsecs: 15000 })
-const HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 6, keepAliveMsecs: 15000, rejectUnauthorized: false })
+/* v65（拖动快进卡顿）：iOS 的媒体加载器会**并发**发多条 Range 请求（首字节探测 + 前向填缓冲 +
+   跳转后的预取），旧值 maxSockets=6 在拖动时会被这些请求堵满，后到的那条排队等前面释放，
+   表现就是"松手后要等一两秒才跳"。这里放宽到 16 并单独留出空闲连接位。 */
+const HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 8, keepAliveMsecs: 20000 })
+const HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 8, keepAliveMsecs: 20000, rejectUnauthorized: false })
 
 const { Store } = require('./store')
 const { SourceManager, QUALITY_FALLBACK, PLATFORM_RANK } = require('./sourceManager')
@@ -416,6 +419,30 @@ function serveStatic(req, res, pathname, baseDir) {
 }
 
 /**
+ * 解析客户端 Range 头（只处理单区间）：
+ *   bytes=start-end / bytes=start- / bytes=-suffix
+ * 返回 { start, end, suffix }，非法或非 bytes 单位返回 null（按整段处理）。
+ */
+function parseBytesRange(h) {
+  if (!h) return null
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(h).trim())
+  if (!m) return null
+  const hasS = m[1] !== ''
+  const hasE = m[2] !== ''
+  if (!hasS && !hasE) return null
+  if (!hasS) {
+    const sfx = parseInt(m[2], 10)
+    if (!isFinite(sfx) || sfx <= 0) return null
+    return { start: -1, end: null, suffix: sfx }
+  }
+  const s = parseInt(m[1], 10)
+  const e = hasE ? parseInt(m[2], 10) : null
+  if (!isFinite(s) || s < 0) return null
+  if (e !== null && (!isFinite(e) || e < s)) return null
+  return { start: s, end: e, suffix: null }
+}
+
+/**
  * 音频/图片代理：解决音源地址的 referer 限制与跨域
  * 图片按 px（CSS 像素 x DPR）统一重写为大尺寸原图，避免播放页封面发虚；音频地址不做任何改写。
  */
@@ -469,15 +496,98 @@ function proxyStream(req, res, targetUrl, px, hop) {
       try { log('proxy', 'redirect', depth + 1, code, next.slice(0, 120)) } catch (_) {}
       return proxyStream(req, res, next, px, depth + 1)
     }
-    const outHeaders = {
+    /* v65（拖动快进卡顿）：Range 语义必须严格正确。
+       WKWebView 的媒体加载器只认「请求了 Range 就必须回 206 + Content-Range，且
+       Content-Length 等于区间长度」。旧实现对一部分音源（上游忽略 Range、直接回整段 200）
+       是把整段 200 连同整段 Content-Length 原样回给内核 —— 内核据此判定"服务端不支持分段"，
+       拖动时既跳不到目标位置，又要从头重下整首，于是表现为松手后长时间卡住。
+       这里补上两件事：① 上游 206 原样透传；② 上游回整段 200 时由服务端自己切出区间合成 206。 */
+    const clientRange = parseBytesRange(req.headers.range)
+    const upLen = Number(up.headers['content-length'] || 0) || 0
+    const upRange = up.headers['content-range'] || ''
+    const isImage = cover.isImageUrl(u.href)
+    const baseOut = {
       'Content-Type': up.headers['content-type'] || 'application/octet-stream',
-      'Accept-Ranges': up.headers['accept-ranges'] || 'bytes',
-      'Cache-Control': 'no-store',
       'Access-Control-Allow-Origin': '*',
+      /* 音频首次探测后换 Range 请求是同一 URL，允许内核短时复用，拖动时省掉重复协商 */
+      'Cache-Control': isImage ? 'no-store' : 'private, max-age=1800',
     }
-    if (up.headers['content-length']) outHeaders['Content-Length'] = up.headers['content-length']
-    if (up.headers['content-range']) outHeaders['Content-Range'] = up.headers['content-range']
-    res.writeHead(code, outHeaders)
+    if (up.headers.etag) baseOut.ETag = up.headers.etag
+    if (up.headers['last-modified']) baseOut['Last-Modified'] = up.headers['last-modified']
+    const headOnly = req.method === 'HEAD'
+
+    /* ① 上游已按区间返回：原样透传（区间长度/总长都以 Content-Range 为准） */
+    if (code === 206) {
+      const h = Object.assign({}, baseOut, { 'Accept-Ranges': 'bytes' })
+      if (upRange) h['Content-Range'] = upRange
+      if (up.headers['content-length']) h['Content-Length'] = up.headers['content-length']
+      res.writeHead(206, h)
+      if (headOnly) { try { up.resume() } catch (_) {} return res.end() }
+      up.pipe(res)
+      up.on('error', () => { try { res.end() } catch (_) {} })
+      return
+    }
+
+    /* ② 客户端要区间、上游却给了整段 200：服务端切出区间，合成标准 206 */
+    if (clientRange && code === 200 && upLen > 0 && !upRange) {
+      const total = upLen
+      let start = clientRange.suffix != null ? Math.max(0, total - clientRange.suffix) : clientRange.start
+      let end = clientRange.suffix != null
+        ? total - 1
+        : (clientRange.end == null ? total - 1 : Math.min(clientRange.end, total - 1))
+      if (start >= total || start > end) {
+        try { up.resume() } catch (_) {}
+        res.writeHead(416, {
+          'Content-Range': 'bytes */' + total,
+          'Accept-Ranges': 'bytes',
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': baseOut['Cache-Control'],
+        })
+        return res.end()
+      }
+      const outLen = end - start + 1
+      res.writeHead(206, Object.assign({}, baseOut, {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': outLen,
+        'Content-Range': 'bytes ' + start + '-' + end + '/' + total,
+      }))
+      if (headOnly) { try { up.resume() } catch (_) {} return res.end() }
+      try { log('proxy', 'range→206', start + '-' + end + '/' + total) } catch (_) {}
+      let skip = start
+      let remain = outLen
+      up.on('data', chunk => {
+        if (remain <= 0) return
+        if (skip > 0) {
+          if (chunk.length <= skip) { skip -= chunk.length; return }
+          chunk = chunk.slice(skip)
+          skip = 0
+        }
+        if (chunk.length > remain) chunk = chunk.slice(0, remain)
+        remain -= chunk.length
+        const ok = res.write(chunk)
+        if (remain <= 0) {
+          try { up.destroy() } catch (_) {}
+          try { res.end() } catch (_) {}
+          return
+        }
+        if (!ok) {
+          try { up.pause() } catch (_) {}
+          res.once('drain', () => { try { up.resume() } catch (_) {} })
+        }
+      })
+      up.on('end', () => { try { if (!res.writableEnded) res.end() } catch (_) {} })
+      up.on('error', () => { try { if (!res.writableEnded) res.end() } catch (_) {} })
+      return
+    }
+
+    /* ③ 其它情况整段透传。没有 Content-Length 时必须明确告知「不支持分段」，
+       否则内核会持续按 Range 重试，形成"越拖越卡、越卡越重试"的死循环。 */
+    const h3 = Object.assign({}, baseOut)
+    if (up.headers['content-length']) h3['Content-Length'] = up.headers['content-length']
+    if (upRange) h3['Content-Range'] = upRange
+    h3['Accept-Ranges'] = up.headers['accept-ranges'] || (upLen > 0 ? 'bytes' : 'none')
+    res.writeHead(code, h3)
+    if (headOnly) { try { up.resume() } catch (_) {} return res.end() }
     up.pipe(res)
     up.on('error', () => { try { res.end() } catch (_) {} })
   })
