@@ -738,7 +738,12 @@
       return
     }
     /* v64：后台里起播时若主元素已被音频图接管，直接走直出元素，避免"进度在走但没声" */
-    if (isHidden() && fxCaptured()) { toBackground(true); return }
+    if (isHidden() && fxCaptured()) {
+      /* 已经在后台直出模式（如锁屏/耳机按下暂停后再起播）：直接续播直出元素 */
+      if (bgMode) { try { liveEl.play() } catch (e) {} ; return }
+      toBackground(true)
+      return
+    }
     ensureFx()
     liveEl.play().catch(function (e) {
       var name = (e && e.name) || ''
