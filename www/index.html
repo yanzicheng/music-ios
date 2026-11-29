@@ -37,6 +37,7 @@
 <link rel="stylesheet" href="css/v58.css">
 <link rel="stylesheet" href="css/v60.css">
 <link rel="stylesheet" href="css/v61.css">
+  <link rel="stylesheet" href="css/v62.css">
 </head>
 <body>
 
@@ -402,6 +403,20 @@
         <div class="fx-h">空间感 <span class="fx-h-sub" id="fxAmbVal">卷积 IR</span></div>
         <div class="fx-chips" id="fxAmb"></div>
         <div class="fx-note">卷积 IR 为内置合成脉冲响应；经典延迟是旧版 delay+feedback 假环绕</div>
+      </div>
+
+      <div class="fx-section">
+        <div class="fx-h">双耳空间音频 <span class="fx-h-sub" id="fxSpatialVal">0%</span></div>
+        <input class="fx-range" id="fxSpatial" type="range" min="0" max="100" step="1" value="0">
+        <div class="fx-note">中置分量送入双耳定位器，靠双耳时间差与头部阴影渲染出真实方位；原立体声干声始终直通，不会塌成单声道</div>
+      </div>
+
+      <div class="fx-switch-row">
+        <div class="fx-switch-txt">
+          <b>环绕巡游</b>
+          <span id="fxOrbitText">声像绕头部缓慢旋转，纯音乐与氛围曲更明显</span>
+        </div>
+        <button class="fx-switch" id="fxOrbit" type="button" data-act="fx-orbit" aria-pressed="false"><i></i></button>
       </div>
 
       <div class="fx-switch-row">

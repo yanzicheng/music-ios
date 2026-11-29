@@ -24,12 +24,19 @@ const EVENT_NAMES = {
 }
 
 const ALL_SOURCES = ['kw', 'kg', 'tx', 'wy', 'mg', 'local']
+/* 音质白名单：此前硬编码只有 4 档，导致音源脚本在 inited 里声明的
+   jymaster(臻品母带) / master(母带) / atmos(杜比全景声) / hires(Hi-Res)
+   被下方 filter 全部过滤，取流永远停在 flac24bit。
+   现改为与 server/quality.js 同一份有序档位表，母带级档位可正常进入取址流程；
+   档位是否真的可用仍由 probe 实测（魔数/位深/体积）判定，标签不会硬放行。 */
+const { DECLARABLE_QUALITYS } = require('./quality')
+const ALLOWED = new Set(DECLARABLE_QUALITYS)
 const SUPPORT_QUALITYS = {
-  kw: ['128k', '320k', 'flac', 'flac24bit'],
-  kg: ['128k', '320k', 'flac', 'flac24bit'],
-  tx: ['128k', '320k', 'flac', 'flac24bit'],
-  wy: ['128k', '320k', 'flac', 'flac24bit'],
-  mg: ['128k', '320k', 'flac', 'flac24bit'],
+  kw: DECLARABLE_QUALITYS.slice(),
+  kg: DECLARABLE_QUALITYS.slice(),
+  tx: DECLARABLE_QUALITYS.slice(),
+  wy: DECLARABLE_QUALITYS.slice(),
+  mg: DECLARABLE_QUALITYS.slice(),
   local: [],
 }
 const SUPPORT_ACTIONS = {
@@ -227,7 +234,10 @@ class ApiSource {
                     const us = data.sources && data.sources[source]
                     if (!us || us.type !== 'music') continue
                     const actions = (SUPPORT_ACTIONS[source] || ['musicUrl']).filter(a => (us.actions || []).includes(a))
-                    const qualitys = (SUPPORT_QUALITYS[source] || []).filter(q => (us.qualitys || []).includes(q))
+                    /* v3.20：白名单已扩到母带级档位，这里保留脚本真实声明的档位集合，
+                       并按白名单（由好到差）排序，下游取址直接用第一个命中档位。
+                       仍会自动剔除脚本声明但不认识的私有档位。 */
+                    const qualitys = (SUPPORT_QUALITYS[source] || []).filter(q => (us.qualitys || []).includes(q) && ALLOWED.has(q))
                     sources[source] = { type: 'music', actions, qualitys }
                   }
                 } catch (e) {

@@ -27,15 +27,22 @@
   /* v3.19：前端兜底超时跟服务端 DEADLINE(7s) 走。旧值 6s 比服务端 15s 短太多，
      慢歌还在服务端对冲解析时前端就先判"解析超时"并切歌，这就是"歌没坏却被跳过"的根因。 */
   var URL_TIMEOUT = 10000
-  /* v3.19：档位降级链。解析失败先同曲降档自救，而不是立刻换歌 */
-  var QUALITY_CHAIN = ['flac24bit', 'flac', '320k', '128k']
+  /* v3.19：档位降级链。解析失败先同曲降档自救，而不是立刻换歌
+     v63（母带档位释放，对齐服务端 server/quality.js 的 TIER_ORDER）：
+       臻品母带 → 母带 → 全景声Plus → 全景声 → 全景声(dolby) → Hi-Res → 24Bit → 无损 → 192K → 320K → 128K
+     注意：档位只是"请求档位"，真实音质由服务端 probe 实测回填（浮层显示实测值），
+     全景声一类容器在 WKWebView 里解不了，服务端会在探测阶段判死并降级，不会虚标。 */
+  var QUALITY_CHAIN = [
+    'jymaster', 'master', 'atmos_plus', 'atmos', 'dolby', 'hires',
+    'flac24bit', 'flac', '192k', '320k', '128k',
+  ]
 
   var S = {
     queue: [],
     index: -1,
     playing: false,
     loading: false,
-    quality: '320k',
+    quality: 'auto',   // v63：与服务端 DEFAULT_CONFIG 对齐（母带档位优先，逐档下探）
     realQuality: '',
     realInfo: null,
     playMode: 'order',      // order 列表循环 / single 单曲循环 / shuffle 随机
@@ -423,11 +430,22 @@
     S.duration = 0
   }
 
-  /* v3.19：同曲降档（Hi-Res 拿不到就退无损/320K），替代"一次失败就切歌" */
-  function downgradeQuality(q) {
+  /* v3.19：同曲降档（Hi-Res 拿不到就退无损/320K），替代"一次失败就切歌"
+     v63：auto / lossless 这类策略档位不在具体档位链里，旧实现 indexOf 得 -1 会直接掉到
+     128k；这里先把策略档展开成实际下探链，再从链头逐级下降。 */
+  var LOSSLESS_CHAIN_FE = ['jymaster', 'master', 'hires', 'flac24bit', 'flac']
+  function descentChain(q) {
+    if (q === 'lossless') return LOSSLESS_CHAIN_FE
+    if (q === 'auto') return QUALITY_CHAIN.slice()
     var i = QUALITY_CHAIN.indexOf(q)
-    if (i < 0) return '128k'
-    return QUALITY_CHAIN[Math.min(QUALITY_CHAIN.length - 1, i + 1)]
+    return i < 0 ? QUALITY_CHAIN.slice() : QUALITY_CHAIN.slice(i)
+  }
+  function downgradeQuality(q, step) {
+    var chain = descentChain(q)
+    var base = (q === 'auto' || q === 'lossless') ? chain[0] : q
+    var i = chain.indexOf(base)
+    if (i < 0) i = 0
+    return chain[Math.min(chain.length - 1, i + (step || 1))]
   }
 
   /**
@@ -539,7 +557,7 @@
          第 1 轮 绕过缓存换音源重解析（同档位），第 2 轮 同曲降档重解析。
          两轮都拿不到地址才真正切下一首，避免慢歌被误判成"解析失败"。 */
       if (attempt < 2) {
-        var dq = downgradeQuality(q)
+        var dq = downgradeQuality(q, attempt)
         var next = { attempt: attempt + 1, bypass: true, q: attempt === 0 ? q : dq }
         if (attempt > 0) next.timeout = 7000
         playAt(idx, next)

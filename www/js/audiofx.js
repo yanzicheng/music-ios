@@ -12,6 +12,11 @@
                                      空间感（IR-RMS 归一 卷积 / 经典延迟 / 关闭）
                                                         ↓
                               立体声宽度（真 M/S 增益 + mid 补偿 + 相位一致性约束）
+                              ├ 干声：M/S 重建后的完整 L/R 直通（保持原始立体声）
+                              └ v63 双耳空间音频支路：M 分量 → 240Hz 高通
+                                  → 左右镜像双 Panner（HRTF 模型，失败回退 equalpower；
+                                     HRTF 镜像 ±58°，orbit 开启时绕头部缓慢巡游）
+                                  → 空间湿声（spatial^1.35 × 0.5）→ 并入主汇点
                                                         ↓
                               EBU R128 响度标准化（可选动态增益）
                                                         ↓
@@ -51,21 +56,23 @@
   var BANDS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
   var BAND_LABEL = ['31', '62', '125', '250', '500', '1k', '2k', '4k', '8k', '16k']
 
-  /* 预设：eq 为 10 段增益(dB)；bass/width/ambience 为 0~1；comp=响度标准化 */
+  /* 预设：eq 为 10 段增益(dB)；bass/width/ambience/spatial 为 0~1；comp=响度标准化
+     spatial=双耳方位渲染强度（0=纯干声，不动原始立体声；1=满档展开）
+     orbit=声像绕头部缓慢巡游开关 */
   var PRESETS = {
     /* 无损直通：完整旁路，源节点直连输出（零处理、零着色、零延迟），
        语义等价于"关闭音效"，但作为预设可直接点选，用于 A/B 对照 */
-    lossless:     { name: '无损直通',    eq: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],              bass: 0,    width: 0,    ambience: 0,    comp: false, bypass: true },
-    original:     { name: '原声',        eq: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],              bass: 0,    width: 0,    ambience: 0,    comp: false },
-    superbass:    { name: '超重低音',    eq: [6, 5, 3, 1, 0, -1, -1, 0, 1, 0],             bass: 0.75, width: 0.15, ambience: 0,    comp: true },
-    vocal:        { name: '清澈人声',    eq: [-2, -2, 0, 2, 4, 4, 3, 1, 0, -1],            bass: 0,    width: 0,    ambience: 0,    comp: true },
-    surround3d:   { name: '3D环绕沉浸',  eq: [1, 2, 2, 1, 0, 0, 1, 2, 3, 2],               bass: 0.25, width: 0.9,  ambience: 0.55, comp: true },
-    concert:      { name: '现场演唱会',  eq: [3, 3, 2, 1, 0, 0, 1, 2, 3, 2],               bass: 0.4,  width: 0.65, ambience: 0.75, comp: true },
-    rock:         { name: '摇滚',        eq: [5, 4, 2, 0, -1, -1, 1, 3, 4, 3],             bass: 0.5,  width: 0.3,  ambience: 0.1,  comp: true },
-    pop:          { name: '流行',        eq: [2, 2, 1, 0, 1, 1, 2, 2, 1, 0],               bass: 0.2,  width: 0.2,  ambience: 0,    comp: true },
-    classical:    { name: '古典',        eq: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],               bass: 0.1,  width: 0.45, ambience: 0.35, comp: false },
-    jazz:         { name: '爵士',        eq: [3, 2, 1, 0, 1, 1, 1, 2, 2, 1],               bass: 0.3,  width: 0.25, ambience: 0.2,  comp: true },
-    electronic:   { name: '电子',        eq: [5, 4, 3, 1, 0, 0, 2, 3, 4, 3],               bass: 0.6,  width: 0.5,  ambience: 0.25, comp: true },
+    lossless:     { name: '无损直通',    eq: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],              bass: 0,    width: 0,    ambience: 0,    comp: false, spatial: 0,    orbit: false, bypass: true },
+    original:     { name: '原声',        eq: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],              bass: 0,    width: 0,    ambience: 0,    comp: false, spatial: 0,    orbit: false },
+    superbass:    { name: '超重低音',    eq: [6, 5, 3, 1, 0, -1, -1, 0, 1, 0],             bass: 0.75, width: 0.15, ambience: 0,    comp: true,  spatial: 0.1,  orbit: false },
+    vocal:        { name: '清澈人声',    eq: [-2, -2, 0, 2, 4, 4, 3, 1, 0, -1],            bass: 0,    width: 0,    ambience: 0,    comp: true,  spatial: 0.12, orbit: false },
+    surround3d:   { name: '3D环绕沉浸',  eq: [1, 2, 2, 1, 0, 0, 1, 2, 3, 2],               bass: 0.25, width: 0.9,  ambience: 0.55, comp: true,  spatial: 0.78, orbit: true  },
+    concert:      { name: '现场演唱会',  eq: [3, 3, 2, 1, 0, 0, 1, 2, 3, 2],               bass: 0.4,  width: 0.65, ambience: 0.75, comp: true,  spatial: 0.55, orbit: false },
+    rock:         { name: '摇滚',        eq: [5, 4, 2, 0, -1, -1, 1, 3, 4, 3],             bass: 0.5,  width: 0.3,  ambience: 0.1,  comp: true,  spatial: 0.2,  orbit: false },
+    pop:          { name: '流行',        eq: [2, 2, 1, 0, 1, 1, 2, 2, 1, 0],               bass: 0.2,  width: 0.2,  ambience: 0,    comp: true,  spatial: 0.25, orbit: false },
+    classical:    { name: '古典',        eq: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],               bass: 0.1,  width: 0.45, ambience: 0.35, comp: false, spatial: 0.4,  orbit: false },
+    jazz:         { name: '爵士',        eq: [3, 2, 1, 0, 1, 1, 1, 2, 2, 1],               bass: 0.3,  width: 0.25, ambience: 0.2,  comp: true,  spatial: 0.3,  orbit: false },
+    electronic:   { name: '电子',        eq: [5, 4, 3, 1, 0, 0, 2, 3, 4, 3],               bass: 0.6,  width: 0.5,  ambience: 0.25, comp: true,  spatial: 0.45, orbit: true  },
   }
 
   /* 空间感实现方式：卷积 IR（默认）/ 旧版 delay+feedback / 关闭 */
@@ -108,6 +115,16 @@
   var MB_GLUE_ATK = 0.03
   var MB_GLUE_REL = 0.25
 
+  /* ---- v63 双耳空间音频（Binaural Spatial）参数 ----
+     用 Web Audio PannerNode 的 HRTF 模型做真双耳方位渲染：Chromium/WKWebView 内置
+     HRTF 数据库，无需外挂 HRTF 素材即可拿到真实的 ITD（双耳时间差）+ ILD（头部阴影）
+     线索；不支持时自动回退 equalpower（仅电平差，无耳间时间差），绝不因此废掉整条支路。 */
+  var SP_HP_HZ = 240         /* 空间支路高通：低频留在干声，避免与干声相消与低频相位问题 */
+  var SP_SPREAD_DEG = 58     /* 左右镜像半张角 */
+  var SP_RADIUS = 1          /* 虚拟声源到头的距离(m)，等于 refDistance，无距离衰减 */
+  var SP_MAX_WET = 0.5       /* spatial=1 时的湿声增益上限 */
+  var ORBIT_SPEED = 0.12     /* 巡游角速度 rad/s ≈ 52 秒绕一圈 */
+
   /* 母带风格预设：glue/sat/air/width 为 0~1 归一量，presence 为 dB、presenceFreq 为架点 */
   var MASTER_PRESETS = {
     clear: { name: '清晰', glue: 0.45, sat: 0.50, air: 0.66, width: 0.60, presence: 1.2, presenceFreq: 3200, makeup: 0.6 },
@@ -136,6 +153,8 @@
     r128: false,
     r128Target: -14,
     ambienceMode: 'ir',
+    spatial: 0,             /* 双耳方位渲染强度 0~1（0=不动原始立体声） */
+    orbit: false,           /* 声像绕头部缓慢巡游 */
     smartVolume: false,     /* 兼容字段：等价于 r128 */
     fade: 0,
     rate: 1,
@@ -161,6 +180,9 @@
   var bypassed = false
   var streamInfo = null
   var irBuilt = false
+  var panningMode = 'none'   /* 实际生效的定位模型：hrtf / equalpower / none */
+  var orbitT0 = -1           /* 巡游相位基准（AudioContext 时钟；-1=未启动，避免 0 被当假值） */
+  var orbitPhase = 0         /* 当前巡游方位角(度)，0=正前 */
 
   /* 实时测量状态 */
   var meter = {
@@ -184,6 +206,8 @@
     gainDb: 0,
     gainS: 1,
     widthFactor: 1,
+    spatial: 0,
+    orbitOn: false,
     headroomDb: 0,
     limReduction: 0,
     limActive: false,
@@ -227,6 +251,8 @@
       r128: !!cfg.r128,
       r128Target: cfg.r128Target,
       ambienceMode: cfg.ambienceMode,
+      spatial: cfg.spatial,
+      orbit: !!cfg.orbit,
       smartVolume: !!cfg.r128,
       fade: cfg.fade,
       rate: cfg.rate,
@@ -487,6 +513,88 @@
       nodes.gS = ctx.createGain(); nodes.gS.gain.value = 1
       nodes.gSn = ctx.createGain(); nodes.gSn.gain.value = -1
 
+      /* ---- 空间音频：真双耳方位渲染（v63） ----
+         取决于运行环境是否支持 PannerNode + HRTF；任一不支持则整条支路静默关闭，
+         主链路（M/S 宽度矩阵）与母带总线完全不受影响。 */
+      nodes.spHp = null
+      nodes.spPanL = null
+      nodes.spPanR = null
+      nodes.spWet = null
+      try {
+        var Ctor = window.PannerNode || window.webkitPannerNode
+        if (Ctor && typeof ctx.createPanner === 'function') {
+          nodes.spHp = ctx.createBiquadFilter()
+          nodes.spHp.type = 'highpass'
+          nodes.spHp.frequency.value = SP_HP_HZ
+          nodes.spHp.Q.value = 0.707
+
+          var hrtfOk = true
+          var mkPan = function () {
+            var pn = ctx.createPanner()
+            /* 逐个尝试 HRTF；个别 WebView 会抛错或静默降级，均按不支持处理，绝不因此废掉整条支路 */
+            try {
+              pn.panningModel = 'HRTF'
+              if (pn.panningModel !== 'HRTF') hrtfOk = false
+            } catch (e0) {
+              hrtfOk = false
+            }
+            if (!hrtfOk) {
+              try { pn.panningModel = 'equalpower' } catch (e1) {}
+            }
+            pn.distanceModel = 'inverse'
+            pn.refDistance = SP_RADIUS
+            pn.maxDistance = 10000
+            pn.rolloffFactor = 1
+            pn.coneInnerAngle = 360
+            pn.coneOuterAngle = 360
+            pn.coneOuterGain = 1
+            /* 旧版位置 API 与新 AudioParam 同时兼容 */
+            if (!pn.positionX && pn.setPosition) {
+              pn.setPosition(0, 0, -SP_RADIUS)
+            }
+            return pn
+          }
+          nodes.spPanL = mkPan()
+          nodes.spPanR = mkPan()
+
+          panningMode = hrtfOk ? 'hrtf' : 'equalpower'
+          if (!hrtfOk) {
+            try {
+              nodes.spPanL.panningModel = 'equalpower'
+              nodes.spPanR.panningModel = 'equalpower'
+            } catch (e5) {}
+            console.warn('[AudioFX] 当前环境不支持 HRTF，双耳空间音频回退 equalpower')
+          }
+
+          /* 听者朝向：面朝 -Z、头顶 +Y，与 Panner 直角坐标一致，保证方位可预期 */
+          try {
+            var lis = ctx.listener
+            if (lis) {
+              if (lis.forwardX) {
+                lis.forwardX.value = 0; lis.forwardY.value = 0; lis.forwardZ.value = -1
+                lis.upX.value = 0; lis.upY.value = 1; lis.upZ.value = 0
+                lis.positionX.value = 0; lis.positionY.value = 0; lis.positionZ.value = 0
+              } else if (lis.setOrientation) {
+                lis.setOrientation(0, 0, -1, 0, 1, 0)
+                lis.setPosition(0, 0, 0)
+              }
+            }
+          } catch (e3) {}
+
+          nodes.spWet = ctx.createGain()
+          nodes.spWet.gain.value = 0
+        } else {
+          panningMode = 'none'
+        }
+      } catch (eSp) {
+        console.warn('[AudioFX] 当前运行环境不支持双耳方位渲染（PannerNode）', eSp)
+        nodes.spHp = null
+        nodes.spPanL = null
+        nodes.spPanR = null
+        nodes.spWet = null
+        panningMode = 'none'
+      }
+
       /* ---- EBU R128 响度标准化增益 + 常开三级限幅 ----
          ① laDelay：4ms 前视，让后级的衰减在峰值到达之前就位（lookahead 思路，
             参考 @synthlet/lookahead-limiter 的前视砖墙结构，但零依赖自实现）；
@@ -640,6 +748,18 @@
       nodes.gS.connect(nodes.wMerge, 0, 0)
       nodes.side.connect(nodes.gSn)
       nodes.gSn.connect(nodes.wMerge, 0, 1)
+
+      /* 空间音频湿声：M 分量 → 高通 → 左右镜像双 Panner（HRTF）→ 湿声增益 → 并入主汇点
+         干声（gM 的完整 L/R）始终直通汇点，因此即使 spatial=1 也不会丢失原立体声 */
+      if (nodes.spHp && nodes.spPanL && nodes.spPanR && nodes.spWet) {
+        nodes.mid.connect(nodes.spHp)
+        nodes.spHp.connect(nodes.spPanL)
+        nodes.spHp.connect(nodes.spPanR)
+        nodes.spPanL.connect(nodes.spWet)
+        nodes.spPanR.connect(nodes.spWet)
+        nodes.spWet.connect(nodes.wMerge, 0, 0)
+        nodes.spWet.connect(nodes.wMerge, 0, 1)
+      }
 
       /* 响度 → 母带总线 → 前视 → 压缩 → 真峰值软钳 → 淡入淡出 → 输出 */
       nodes.wMerge.connect(nodes.loud)
@@ -905,6 +1025,63 @@
     meter.widthFactor = factor
   }
 
+  /* ---------------- 空间音频：真双耳方位渲染（v63） ---------------- */
+  /* 方位角 azimuth：0=正前方，正值偏右，负值偏左；elevation 固定 0（水平面） */
+  function placePanner(pn, azimuthDeg, elevDeg, t) {
+    if (!pn) return
+    var az = azimuthDeg * Math.PI / 180
+    var el = (elevDeg || 0) * Math.PI / 180
+    var hx = Math.sin(az) * Math.cos(el) * SP_RADIUS
+    var hy = Math.sin(el) * SP_RADIUS
+    var hz = -Math.cos(az) * Math.cos(el) * SP_RADIUS
+    try {
+      if (pn.positionX) {
+        pn.positionX.setTargetAtTime(hx, t, 0.08)
+        pn.positionY.setTargetAtTime(hy, t, 0.08)
+        pn.positionZ.setTargetAtTime(hz, t, 0.08)
+      } else if (pn.setPosition) {
+        pn.setPosition(hx, hy, hz)
+      }
+    } catch (e) {}
+  }
+
+  /* 按当前 spatial 强度与 orbit 状态刷新两个镜像声源的位置 */
+  function updateSpatialPositions(t, orbiting) {
+    if (!nodes || !nodes.spPanL || !nodes.spPanR) return
+    var sp = meter.spatial
+    var spread = SP_SPREAD_DEG * sp
+    var base = 0
+    if (orbiting) {
+      if (orbitT0 < 0) orbitT0 = t
+      var elapsed = t - orbitT0
+      if (elapsed < 0) elapsed = 0
+      base = (elapsed * ORBIT_SPEED * 180 / Math.PI) % 360
+      orbitPhase = base
+    }
+    var aL = ((base - spread + 540) % 360) - 180
+    var aR = ((base + spread + 540) % 360) - 180
+    placePanner(nodes.spPanL, aL, 0, t)
+    placePanner(nodes.spPanR, aR, 0, t)
+  }
+
+  function applySpatial(t) {
+    if (!nodes) return
+    if (!nodes.spPanL || !nodes.spPanR || !nodes.spWet) {
+      meter.spatial = 0
+      meter.orbitOn = false
+      return
+    }
+    var sp = cfg.enabled ? clamp(cfg.spatial, 0, 1) : 0
+    /* 湿声按 s^1.35 增长：低档位只有轻微方位色彩，高档位才形成明显包裹 */
+    var wet = SP_MAX_WET * Math.pow(sp, 1.35)
+    nodes.spWet.gain.setTargetAtTime(wet, t, 0.08)
+    meter.spatial = sp
+    var orb = !!cfg.orbit && sp > 0 && cfg.enabled
+    meter.orbitOn = orb
+    if (!orb) { orbitT0 = -1; orbitPhase = 0 }
+    updateSpatialPositions(t, orb)
+  }
+
   function tick() {
     if (!nodes || !ctx) return
     var now = (window.performance && window.performance.now) ? window.performance.now() : Date.now()
@@ -1005,6 +1182,10 @@
         meter.fast = (now - meter.songStart) < 3000
         updateLoudness(ctx.currentTime)
         if (cfg.width > 0) applyWidth(ctx.currentTime)
+        /* 巡游：按 AudioContext 时钟推进方位角，100ms 一步 + 0.08s 平滑，够细腻且开销低 */
+        if (meter.orbitOn && cfg.orbit && cfg.spatial > 0 && nodes.spPanL) {
+          updateSpatialPositions(ctx.currentTime, true)
+        }
       }
     }
   }
@@ -1031,6 +1212,8 @@
     meter.gainDb = 0
     meter.gainS = 1
     meter.widthFactor = 1
+    meter.spatial = 0
+    meter.orbitOn = false
     meter.limReduction = 0
     meter.limActive = false
     meter.mbGr = 0
@@ -1177,6 +1360,9 @@
       /* 宽度矩阵（含 mid 补偿） */
       applyWidth(t)
 
+      /* 双耳方位渲染（与卷积混响分工：混响管环境尾巴，Panner 管方位线索） */
+      applySpatial(t)
+
       /* 母带总线：在 R128 响度之后、限幅之前着色与整合响度 */
       applyMastering(t, on)
 
@@ -1240,6 +1426,8 @@
         cfg.r128Target = clamp(saved.r128Target === undefined ? -14 : saved.r128Target, -23, -6)
         var am = String(saved.ambienceMode || 'ir')
         cfg.ambienceMode = am === 'legacy' || am === 'off' ? am : 'ir'
+        cfg.spatial = clamp(saved.spatial || 0, 0, 1)
+        cfg.orbit = !!saved.orbit
         cfg.smartVolume = !!cfg.r128
         cfg.fade = clamp(saved.fade || 0, 0, 5)
         cfg.rate = clamp(saved.rate || 1, 0.5, 2)
@@ -1387,6 +1575,8 @@
       cfg.eq = (p.eq || cfg.eq).slice()
       cfg.bass = clamp(p.bass || 0, 0, 1)
       cfg.width = clamp(p.width || 0, 0, 1)
+      cfg.spatial = clamp(p.spatial || 0, 0, 1)
+      cfg.orbit = !!p.orbit
       cfg.r128 = p.comp === undefined ? cfg.r128 : !!p.comp
       cfg.smartVolume = !!cfg.r128
       /* 无损直通预设 = 零处理旁路：把开关语义一并置为关闭，保证 src 直连输出 */
@@ -1421,6 +1611,12 @@
 
     /** 谐波激励强度 0~1 */
     setExciter: function (v) { cfg.exciter = clamp(v, 0, 1); apply(); persist() },
+
+    /** 双耳方位渲染强度 0~1（0=关闭，完全不动原立体声） */
+    setSpatial: function (v) { cfg.spatial = clamp(v, 0, 1); apply(); persist(); return cfg.spatial },
+
+    /** 声像绕头部缓慢巡游开关 */
+    setOrbit: function (b) { cfg.orbit = !!b; apply(); persist(); return cfg.orbit },
 
     /** EBU R128 响度标准化开关 */
     setR128: function (b) {
@@ -1461,9 +1657,9 @@
       if (!cfg.enabled) return true
       var p = PRESETS[cfg.preset]
       if (!p && !cfg.customPresets[cfg.preset]) {
-        return cfg.eq.every(function (v) { return v === 0 }) && cfg.bass === 0 && cfg.width === 0 && cfg.exciter === 0
+        return cfg.eq.every(function (v) { return v === 0 }) && cfg.bass === 0 && cfg.width === 0 && cfg.exciter === 0 && cfg.spatial === 0
       }
-      return cfg.preset === 'original' && cfg.bass === 0 && cfg.width === 0 && cfg.exciter === 0
+      return cfg.preset === 'original' && cfg.bass === 0 && cfg.width === 0 && cfg.exciter === 0 && cfg.spatial === 0
     },
 
     /** 是否处于"零处理"状态（关闭音效或选中无损直通预设） */
@@ -1482,6 +1678,8 @@
         bass: cfg.bass,
         width: cfg.width,
         exciter: cfg.exciter,
+        spatial: cfg.spatial,
+        orbit: !!cfg.orbit,
         comp: cfg.r128,
         custom: true,
       }
@@ -1640,6 +1838,14 @@
         width: { cfg: cfg.width, applied: meter.gainS, factor: meter.widthFactor },
         bass: cfg.bass,
         exciter: cfg.exciter,
+        spatial: {
+          cfg: cfg.spatial,
+          applied: meter.spatial,
+          mode: panningMode,
+          orbit: !!cfg.orbit,
+          orbitOn: !!meter.orbitOn,
+          azimuth: Math.round(orbitPhase * 10) / 10,
+        },
         ambience: cfg.ambienceMode,
         ambienceOn: !!cfg.enabled && (cfg.ambienceMode !== 'off'),
         r128: !!cfg.r128,

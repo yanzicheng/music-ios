@@ -13,8 +13,10 @@ const FILES = {
 }
 
 const DEFAULT_CONFIG = {
-  // 2026-11-19 音质整改：默认只要最好的音质（Hi-Res 24bit/FLAC），不再默认 320k
-  quality: 'flac24bit',
+  /* 2026-11-19 音质整改：默认只要最好的音质（Hi-Res 24bit/FLAC），不再默认 320k
+     2026-11-29 母带档位释放（iOS 同步）：默认改为 auto —— 从 jymaster/master/
+     atmos 等母带档位起逐档下探，拿到什么就按 probe 实测真实标注，不再锁死 flac24bit */
+  quality: 'auto',
   volume: 0.8,
   playMode: 'list', // list | single | random
   downloadDir: path.join(ROOT, '下载'),
@@ -31,6 +33,12 @@ const DEFAULT_CONFIG = {
     eq: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], // 10 段增益 dB：31/62/125/250/500/1k/2k/4k/8k/16k
     width: 0,        // 立体声宽度 0~1
     bass: 0,         // 低音增强 0~1
+    exciter: 0,      // 谐波激励 0~1
+    r128: false,     // EBU R128 响度标准化
+    r128Target: -14, // 目标响度 LUFS
+    ambienceMode: 'ir', // 空间感实现：ir 卷积 / legacy 经典延迟 / off
+    spatial: 0,      // 双耳方位渲染强度 0~1（0=严格直通，不动原始立体声）
+    orbit: false,    // 声像绕头部缓慢巡游
     smartVolume: false, // 智能音量平衡（压缩器响度均衡）
     fade: 0,         // 淡入淡出秒数 0~5
     rate: 1,         // 播放速度 0.5~2

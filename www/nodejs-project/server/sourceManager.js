@@ -12,19 +12,13 @@ const { probePlayable } = require('./probe')
 const SRC_DIR = process.env.LX_SRC_DIR ? path.resolve(process.env.LX_SRC_DIR) : path.resolve(__dirname, '../../音源')
 
 /**
- * 音质档位降级链：
- *  - 具体档位：128k / 320k / flac / flac24bit
- *  - auto     ：最高可用逐级尝试，界面按实测真实标注（不虚假标称）
+ * 音质档位降级链（v3.20：改为由 server/quality.js 统一生成，不再本地硬编码）
+ *  - 具体档位：jymaster / master / atmos_plus / atmos / hires / flac24bit / flac / 192k / 320k / 128k
+ *  - auto     ：从最高档逐级尝试（母带档位优先于 flac24bit），界面按实测真实标注
  *  - lossless ：严格无损（只接受实测确认为真 FLAC 的直链，有损冒充一律换源）
+ * 母带档位顺序：jymaster → master → atmos → hires → flac24bit → flac → 320k → 128k
  */
-const QUALITY_FALLBACK = {
-  '128k': ['128k'],
-  '320k': ['320k', '128k'],
-  flac: ['flac', '320k', '128k'],
-  flac24bit: ['flac24bit', 'flac', '320k', '128k'],
-  auto: ['flac24bit', 'flac', '320k', '128k'],
-  lossless: ['flac24bit', 'flac'],
-}
+const { QUALITY_CHAINS: QUALITY_FALLBACK, MASTER_TIERS, SPATIAL_TIERS, pickTier } = require('./quality')
 
 /** 严格无损档位（实测为有损/非 FLAC 容器的一律丢弃，不降级标称） */
 const LOSSLESS_ONLY = new Set(['lossless'])
@@ -59,7 +53,8 @@ function probeSpec(probe) {
   if (magic === 'fLaC' || /flac/i.test(ct)) codec = 'flac'
   else if (magic === 'OggS' || /ogg/i.test(ct)) codec = 'ogg'
   else if (magic === 'RIFF' || /wav/i.test(ct)) codec = 'wav'
-  else if (/m4a|mp4/i.test(ct) || magic.includes('ftyp')) codec = 'aac'
+  else if (/m4a|mp4/i.test(ct) || magic.includes('ftyp') || (probe && probe.mp4Codec === 'mp4a')) codec = 'aac'
+  else if (probe && probe.mp4Codec) codec = probe.mp4Codec // 理论上不可解码的封装已被 probe 判死，这里只做兜底标注
   else if (magic.startsWith('ID3') || (probe && probe.magic)) codec = 'mp3'
   return {
     codec,
@@ -82,9 +77,16 @@ function actualQuality(requested, probe, seconds) {
   }
   if (magic === 'OggS' || /ogg/i.test(ct)) return 'ogg'
   if (magic === 'RIFF' || /wav/i.test(ct)) return 'wav'
-  if (/m4a|mp4/i.test(ct) || String(probe && probe.magic).includes('ftyp')) return 'm4a'
-  // mp3 类：请求档位为无损但实际拿到有损，按体积与时长估码率
-  if (requested === 'flac' || requested === 'flac24bit') {
+  if (/m4a|mp4/i.test(ct) || String(probe && probe.magic).includes('ftyp') || (probe && probe.mp4Codec === 'mp4a')) {
+    /* AAC 容器没有位深概念，按体积/时长估码率落回真实有损档位，
+       不再返回容器名 "m4a"，避免界面出现无法对应档位的字样 */
+    const total = (probe && probe.total) || 0
+    const kbps = seconds > 0 ? (total * 8) / seconds / 1000 : 0
+    if (!(seconds > 0)) return total > 6 * 1048576 ? '320k' : '128k'
+    return kbps >= 240 ? '320k' : '128k'
+  }
+  // mp3 类：请求档位为无损/母带但实际拿到有损，按体积与时长估码率
+  if (requested === 'flac' || requested === 'flac24bit' || MASTER_TIERS.has(requested)) {
     const total = (probe && probe.total) || 0
     const kbps = seconds > 0 ? (total * 8) / seconds / 1000 : 0
     // 酷我等源的私有封装（\x03\x1b.p 头）没有 fLaC 魔数，码率极高时按无损处理
@@ -267,10 +269,11 @@ class SourceManager {
     const candidates = this.instances
       .filter(a => a.support(source, 'musicUrl'))
       .sort((a, b) => {
-        // 音质优先：能提供 flac24bit 的音源排在前面（同一平台内先抢真 24bit 通道）
-        const hiA = (a.sources[source].qualitys || []).includes('flac24bit') ? 1 : 0
-        const hiB = (b.sources[source].qualitys || []).includes('flac24bit') ? 1 : 0
-        if (hiA !== hiB) return hiB - hiA
+        // 音质优先：按「当前请求档位在候选降级链中的位置」排序，
+        // 能提供母带/24bit 通道的音源排前面（v3.20：不再只认 flac24bit 一档）
+        const rankA = pickTier(qualityOrder, a.sources[source].qualitys || []).rank
+        const rankB = pickTier(qualityOrder, b.sources[source].qualitys || []).rank
+        if (rankA !== rankB) return rankA - rankB
         // 其次按「历史成功率 + 实测无损命中率」，同分时保持 calcPriority 的高分顺序
         return (this._rate(b) + this._trust(b)) - (this._rate(a) + this._trust(a))
       })
@@ -384,15 +387,23 @@ class SourceManager {
             succeed({
               url,
               quality: act,
-              requested: q,
+              requested: quality, // 用户原始请求（可能是 auto/lossless 策略档）
+              tier: q,            // 实际向音源申请的档位（降级链命中项）
               detail: f ? `${f.bitsPerSample}bit/${(f.sampleRate / 1000).toFixed(1)}kHz` : '',
               codec: spec.codec,
               bitsPerSample: spec.bitsPerSample,
               sampleRate: spec.sampleRate,
               channels: spec.channels,
               lossless: LOSSLESS_TIERS.has(act),
-              // 标称 Hi-Res 但实测仅 16bit：前端提示"标称24bit实则16bit"，避免虚假宣传
-              fakeHiRes: q === 'flac24bit' && act === 'flac',
+              /* 请求的是母带档位，且实测确实拿到了真无损（16bit 及以上 FLAC）才算"母带已达成"；
+                 只要实测掉到 MP3/AAC，master 就必须为 false，避免标称母带却放有损数据 */
+              master: (MASTER_TIERS.has(q) || MASTER_TIERS.has(quality)) && LOSSLESS_TIERS.has(act),
+              /* 空间音频：WebView 解码链不支持 E-AC3/AC4，probe 已把这类容器判死并降级，
+                 因此永远不可能真正播放 atmos 流，如实恒为 false，绝不虚标 */
+              spatial: false,
+              // 标称 Hi-Res/母带 但实测仅 16bit：前端提示实测真值，避免虚假宣传
+              // （判据仍是 bitsPerSample>=24 才算 flac24bit，不因档位放宽）
+              fakeHiRes: (q === 'flac24bit' || MASTER_TIERS.has(q)) && act === 'flac',
               api: api.meta.name,
               size: p.total,
               contentType: p.contentType,
@@ -500,7 +511,8 @@ class SourceManager {
 
   /** 记录"标称无损 vs 实测无损"，供排序把真无损源排前面 */
   _markQuality(api, claimed, actual) {
-    if (!LOSSLESS_TIERS.has(claimed)) return
+    // 母带档位若实测为真无损同样计入命中，母带声称却只给有损的源会被降权
+    if (!LOSSLESS_TIERS.has(claimed) && !MASTER_TIERS.has(claimed)) return
     const key = api.meta.fileName
     const st = this.qualityStats.get(key) || { claim: 0, real: 0, fake: 0 }
     st.claim++
@@ -553,5 +565,5 @@ class SourceManager {
   }
 }
 
-module.exports = { SourceManager, QUALITY_FALLBACK, LOSSLESS_ONLY, LOSSLESS_TIERS, PLATFORM_DENY, PLATFORM_RANK, actualQuality, probeSpec, SRC_DIR }
+module.exports = { SourceManager, QUALITY_FALLBACK, LOSSLESS_ONLY, LOSSLESS_TIERS, MASTER_TIERS, SPATIAL_TIERS, PLATFORM_DENY, PLATFORM_RANK, actualQuality, probeSpec, SRC_DIR }
 

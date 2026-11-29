@@ -1,0 +1,63 @@
+/* =============================================================
+   v62.css — 母带档位释放 + 双耳空间音频（增量样式）
+   1. 音质档位列表：母带 / 全景声档位的角标与摘要行排版收紧
+   2. 音效面板：#fxSpatial 双耳空间音频滑杆的强调色与刻度感
+   3. #fxOrbit 环绕巡游开关行的间距与"未生效"提示
+   仅新增，不覆盖 v33~v61 里既有的 .q-row / .fx-section / .fx-switch 规则
+   ============================================================= */
+
+/* ---------------- 1. 音质档位：母带档角标 ---------------- */
+/* 档位变多后，行高与说明文字需要更紧凑，避免 qList 首屏只露出两三条 */
+#qList .q-row {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+#qList .q-main b {
+  letter-spacing: .2px;
+}
+
+#qList .q-main i {
+  line-height: 1.35;
+}
+
+/* 顶配/推荐这类角标在母带档上更醒目一点，但不抢走选中态 */
+#qList .q-tag {
+  flex: 0 0 auto;
+  font-weight: 600;
+}
+
+/* 实测区标题是"臻品母带/母带"这类较长文案时不要撑破一行 */
+#qRealTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------------- 2. 双耳空间音频滑杆 ---------------- */
+#fxSpatial {
+  accent-color: #31c27c;
+}
+
+/* 未开启时滑杆略暗，避免误以为已经在渲染方位 */
+#fxSpatial[value="0"] {
+  opacity: .82;
+}
+
+#fxSpatialVal {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------- 3. 环绕巡游开关行 ---------------- */
+/* 紧跟在空间感区块之后，与上方 fx-section 之间留出与其它 switch-row 一致的间距 */
+.fx-switch-row + .fx-switch-row {
+  margin-top: 2px;
+}
+
+#fxOrbit[aria-pressed="true"] {
+  box-shadow: 0 0 0 1px rgba(49, 194, 124, .45);
+}
+
+#fxOrbitText {
+  line-height: 1.4;
+}

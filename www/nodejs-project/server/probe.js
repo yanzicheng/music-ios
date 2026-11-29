@@ -7,14 +7,40 @@
 const { rawRequest } = require('./net')
 
 // 各档位大致字节率（用于按时长估算最小合理体积）
+// v3.20：补齐母带/空间音频档位，避免新档位回落到 128k 的宽松阈值而放过试听片段
 const RATE = {
   '128k': 14 * 1024,
+  '192k': 20 * 1024,
   '320k': 36 * 1024,
   flac: 55 * 1024,
   flac24bit: 100 * 1024,
+  hires: 100 * 1024,     // Hi-Res：24bit/48~96kHz FLAC
+  master: 105 * 1024,    // 母带
+  jymaster: 110 * 1024,  // 臻品母带（比母带更高规格）
+  atmos: 60 * 1024,      // 杜比全景声（E-AC3/AC-4 封装，码率低于无损）
+  atmos_plus: 70 * 1024,
+  dolby: 60 * 1024,
 }
 
 const AUDIO_CT = /^(audio\/|application\/(octet-stream|ogg|x-flac))/i
+
+/**
+ * Chromium（WebView 内 Audio / MediaSource）可解码的 MP4 音频编码四字码
+ * 只认 AAC(mp4a)。E-AC3(ec-3)/AC3(ac-3)/AC4(ac-4)/ALAC/DTS 等一律解不了，
+ * 表现为"进度条在走但没声音"或直接 error。这类地址必须在探测阶段判死并降级，
+ * 绝不能因为标称 atmos/全景声就放行。
+ */
+const MP4_PLAYABLE = new Set(['mp4a'])
+
+/** 从 m4a/mp4 首包里嗅探音频编码四字码（仅当 moov/stsd 落在首个 8KB 内才能看到） */
+function mp4Codec(buf) {
+  if (!buf || buf.length < 12) return ''
+  if (buf.slice(4, 8).toString('latin1') !== 'ftyp') return ''
+  const scan = buf.slice(0, Math.min(buf.length, 8192))
+  const cands = ['ec-3', 'ac-3', 'ac-4', 'alac', 'dtsc', 'mp4a', 'fLaC', 'Opus']
+  for (const c of cands) if (scan.indexOf(Buffer.from(c, 'latin1')) >= 0) return c
+  return ''
+}
 
 function magicInfo(buf) {
   if (!buf || buf.length < 4) return { magic: '', audio: false }
@@ -93,11 +119,23 @@ async function probePlayable(url, opts = {}) {
   if (!audio && !AUDIO_CT.test(ct)) {
     return { ok: false, reason: '不是音频数据 (' + ct + ' ' + magic + ')', total, contentType: ct, magic }
   }
+  /* v3.20：母带/全景声档位的容器嗅探。
+     atmos 档位常见返回 E-AC3(ec-3)/AC4(ac-4) 封装的 m4a，Chromium 音频解码链不支持，
+     播放表现为无声或直接 error；这里如实判死，让上层降级到 flac24bit/flac/320k，
+     绝不靠"脚本声明了 atmos"就放行。 */
+  const m4a = mp4Codec(resp.raw)
+  if (m4a && !MP4_PLAYABLE.has(m4a)) {
+    return {
+      ok: false,
+      reason: `容器编码 ${m4a.toUpperCase()}，Chromium 无法解码（全景声等封装需降级）`,
+      total, contentType: ct, magic, mp4Codec: m4a,
+    }
+  }
   if (total < needBytes) {
     return { ok: false, reason: `体积不足(${(total / 1048576).toFixed(2)}MB < ${(needBytes / 1048576).toFixed(2)}MB)，疑似试听片段`, total, contentType: ct, magic }
   }
   const fi = magic === 'fLaC' ? flacInfo(resp.raw) : null
-  return { ok: true, total, contentType: ct, magic, flac: fi }
+  return { ok: true, total, contentType: ct, magic, flac: fi, mp4Codec: m4a }
 }
 
-module.exports = { probePlayable, magicInfo, flacInfo, RATE }
+module.exports = { probePlayable, magicInfo, flacInfo, mp4Codec, RATE }

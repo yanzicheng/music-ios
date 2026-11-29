@@ -3153,6 +3153,14 @@
 
   function realLabel(q) {
     return ({
+      /* v63：母带档位释放，实测值可能是母带/全景声容器（是否真能解码由 probe 判死降级） */
+      jymaster: '臻品母带',
+      master: '母带',
+      atmos_plus: '全景声 Plus',
+      atmos: '全景声',
+      dolby: '全景声',
+      hires: 'Hi-Res',
+      '192k': '较高 192K',
       '128k': '标准 128K',
       '320k': '较高 320K',
       flac: '无损 FLAC',
@@ -3182,18 +3190,32 @@
      —— 面板 position:fixed 全屏独立层，只有 .sp-scroll 内部滚动
      =========================================================== */
   var soundTab = 'quality'
+  /* v63：母带 / 全景声档位已释放（音源脚本本就声明了这些档位）。
+     本面板只负责"请求档位"，右侧实测区永远显示 probe 的真实结果；
+     全景声这类容器若被 WKWebView 判为不可解码，服务端会判死并逐档降级，不会无声硬放。 */
   var Q_ITEMS = [
-    { k: 'auto', t: '自动', d: '逐档尝试，能上无损就上无损', tag: '' },
+    { k: 'auto', t: '自动', d: '从臻品母带逐档下探，能上母带就上母带', tag: '推荐' },
     { k: 'lossless', t: '严格无损', d: '只接受实测真无损，宁缺毋滥', tag: '最严谨' },
-    { k: '128k', t: '标准', d: 'MP3 128K · 省流量', tag: '' },
-    { k: '320k', t: '较高', d: 'MP3 320K · 推荐', tag: '默认' },
+    { k: 'jymaster', t: '臻品母带', d: '音源最高母带档 · 拿不到会逐档降级', tag: '顶配' },
+    { k: 'master', t: '母带', d: '母带档位 · 需音源支持', tag: '' },
+    { k: 'atmos', t: '全景声', d: '全景声档位 · 若返回不可解码封装会自动降级', tag: '' },
+    { k: 'hires', t: 'Hi-Res', d: '高解析母带 · 实测不达标会标真值', tag: '' },
+    { k: 'flac24bit', t: 'Hi-Res 24Bit', d: '标称 24bit，实测不达标会标真值', tag: '' },
     { k: 'flac', t: '无损', d: 'FLAC · 实测 16bit 起', tag: '' },
-    { k: 'flac24bit', t: 'Hi-Res', d: '标称 24bit，实测不达标会标真值', tag: '' },
+    { k: '320k', t: '较高', d: 'MP3 320K · 省流兜底', tag: '' },
+    { k: '128k', t: '标准', d: 'MP3 128K · 最省流量', tag: '' },
   ]
 
   function qShort(q) {
     /* v62：本地接管时底栏只显示「本地」，无损细节在音质面板的徽标与实测行里 */
-    return ({ auto: '自动', lossless: '严格无损', '128k': '标准', '320k': '较高', flac: '无损', flac24bit: 'Hi-Res', '本地无损': '本地', '本地': '本地' })[q] || (q || '较高')
+    return ({
+      auto: '自动', lossless: '严格无损',
+      jymaster: '臻品母带', master: '母带',
+      atmos_plus: '全景声+', atmos: '全景声', dolby: '全景声',
+      hires: 'Hi-Res', '192k': '192K',
+      '128k': '标准', '320k': '较高', flac: '无损', flac24bit: 'Hi-Res',
+      '本地无损': '本地', '本地': '本地',
+    })[q] || (q || '较高')
   }
 
   function soundOpen(tab) {
@@ -3258,7 +3280,14 @@
 
   /* 实测编码一行摘要：codec + 位深/采样率 + 大小 + 音源 */
   var LOSSLESS_REAL = { flac: 1, flac24bit: 1 }
-  var CODEC_OF = { flac24bit: 'FLAC 24bit', flac: 'FLAC', '320k': 'MP3', '128k': 'MP3' }
+  var CODEC_OF = {
+    flac24bit: 'FLAC 24bit', flac: 'FLAC',
+    jymaster: 'FLAC', master: 'FLAC', hires: 'FLAC',
+    atmos: 'E-AC3', atmos_plus: 'E-AC3', dolby: 'E-AC3',
+    '192k': 'MP3', '320k': 'MP3', '128k': 'MP3',
+  }
+  /* 母带/高解析类请求档位：实测为真无损时标"母带"而不是普通无损 */
+  var MASTER_REQ = { jymaster: 1, master: 1, hires: 1 }
 
   function realCodec(real, info) {
     if (info && info.codec) return String(info.codec).toUpperCase()
@@ -3321,8 +3350,10 @@
     }
     var real = st.realQuality || ''
     var isLossless = !!LOSSLESS_REAL[real]
-    /* 标称 Hi-Res 却只拿到 16bit FLAC：请求档位与实际编码不一致 */
-    var fakeHiRes = !!(info && (info.fakeHiRes || (info.requested === 'flac24bit' && real === 'flac')))
+    /* tier = 实际向音源申请的档位（降级链命中项），比原始请求更能说明"标称什么" */
+    var req = (info && (info.tier || info.requested)) || st.quality || ''
+    /* 标称 Hi-Res/母带 却只拿到 16bit FLAC：请求档位与实际编码不一致（判据仍看实测位深） */
+    var fakeHiRes = !!(info && (info.fakeHiRes || ((req === 'flac24bit' || MASTER_REQ[req]) && real === 'flac')))
 
     if (title) title.textContent = lm ? '本地文件' : (real ? (realLabel(real) || String(real).toUpperCase()) : '解析中…')
     if (sub) {
@@ -3338,11 +3369,11 @@
       } else if (fakeHiRes) {
         badge.hidden = false
         badge.className = 'q-badge warn'
-        badge.textContent = '标称24bit·实测16bit'
+        badge.textContent = '标称' + qShort(req) + '·实测' + (real === 'flac' ? '16bit' : qShort(real))
       } else if (isLossless) {
         badge.hidden = false
         badge.className = 'q-badge ok'
-        badge.textContent = '真无损'
+        badge.textContent = MASTER_REQ[req] ? '母带·真无损' : '真无损'
       } else if (real) {
         badge.hidden = false
         badge.className = 'q-badge'
@@ -3708,6 +3739,18 @@
     if (ex) ex.value = Math.round((st.exciter || 0) * 100)
     var exv = $('#fxExciterVal')
     if (exv) exv.textContent = Math.round((st.exciter || 0) * 100) + '%'
+    var sp = $('#fxSpatial')
+    if (sp) sp.value = Math.round((st.spatial || 0) * 100)
+    var spv = $('#fxSpatialVal')
+    if (spv) spv.textContent = Math.round((st.spatial || 0) * 100) + '%'
+    var ob = $('#fxOrbit')
+    if (ob) ob.setAttribute('aria-pressed', st.orbit ? 'true' : 'false')
+    var obt = $('#fxOrbitText')
+    if (obt) {
+      obt.textContent = st.orbit
+        ? (st.spatial > 0 ? '已开启：声像持续绕头部巡游' : '已开启，但方位强度为 0 时不生效')
+        : '声像绕头部缓慢旋转，纯音乐与氛围曲更明显'
+    }
     fxRenderAmb()
     fxRenderR128()
     fxRenderMastering()
@@ -4025,6 +4068,19 @@
       r.addEventListener('change', function () { fxRenderMastering() })
     })
 
+    var sp = $('#fxSpatial')
+    if (sp) sp.addEventListener('input', function () {
+      var v = Number(sp.value) / 100
+      AudioFX.setSpatial(v)
+      var el = $('#fxSpatialVal')
+      if (el) el.textContent = Math.round(v * 100) + '%'
+      /* 强度从 0 抬起时，同步刷新巡游开关的提示文案 */
+      var obt = $('#fxOrbitText')
+      if (obt) {
+        var st2 = fxState()
+        if (st2 && st2.orbit) obt.textContent = v > 0 ? '已开启：声像持续绕头部巡游' : '已开启，但方位强度为 0 时不生效'
+      }
+    })
     var fr = $('#fxFade')
     if (fr) fr.addEventListener('input', function () {
       var v = Number(fr.value)
@@ -4065,6 +4121,15 @@
     if (!AudioFX.setAmbienceMode(mode)) return
     fxRenderAll()
     toast('空间感：' + (mode === 'delay' ? '经典延迟（假环绕）' : '卷积 IR'))
+  }
+
+  function fxToggleOrbit() {
+    var st = fxState()
+    if (!st) return
+    var on = AudioFX.setOrbit(!st.orbit)
+    fxRenderAll()
+    if (on && !(st.spatial > 0)) toast('环绕巡游已开启，先把「双耳空间音频」强度调起来才能真正听到')
+    else toast(on ? '环绕巡游已开启' : '环绕巡游已关闭')
   }
 
   function fxPickR128Target(lufs) {
@@ -4565,6 +4630,7 @@
         case 'fx-smart': fxToggleSmart(); break
         case 'fx-r128': fxToggleR128(); break
         case 'fx-amb': fxPickAmb(el.getAttribute('data-mode')); break
+        case 'fx-orbit': fxToggleOrbit(); break
         case 'fx-r128-target': fxPickR128Target(el.getAttribute('data-lufs')); break
         case 'fx-mastering': fxToggleMastering(); break
         case 'fx-mb-preset': fxPickMasterPreset(el.getAttribute('data-id')); break
