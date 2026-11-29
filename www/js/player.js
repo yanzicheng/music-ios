@@ -542,19 +542,35 @@
     S.tlyric = []
     S.lyricIndex = -1
     emit('lyric', -1)
-    API.lyric(song).then(function (res) {
-      if (token !== loadToken) return
-      var main = parseLrc(res && res.lyric)
-      var trans = parseLrc(res && res.tlyric)
-      S.lyric = mergeTranslation(main, trans)
-      S.tlyric = trans
-      S.lyricIndex = -1
-      emit('lyric', -1)
-    }).catch(function () {
-      if (token !== loadToken) return
-      S.lyric = []
-      emit('lyric', -1)
-    })
+    /* v67（build-28）：歌词请求失败自动重试。
+       真机上"锁屏暂停 → 解锁"后偶发显示「暂无歌词」，复现路径是：回前台瞬间本地 Node 服务还在
+       唤醒中，第一次 /lyric 请求直接失败，旧实现一次失败就清空并定格在"暂无歌词"，只能杀掉重开。
+       这里失败后按 1.2s / 2.4s 退避重试两次，仍失败才落空态。 */
+    var tries = 0
+    var fetchLyric = function () {
+      API.lyric(song).then(function (res) {
+        if (token !== loadToken) return
+        var main = parseLrc(res && res.lyric)
+        var trans = parseLrc(res && res.tlyric)
+        S.lyric = mergeTranslation(main, trans)
+        S.tlyric = trans
+        S.lyricIndex = -1
+        dlog('lyric:ok', 'lines=' + S.lyric.length + ' retry=' + tries)
+        emit('lyric', -1)
+      }).catch(function (e) {
+        if (token !== loadToken) return
+        if (tries < 2) {
+          tries++
+          dlog('lyric:retry', 'n=' + tries + ' ' + ((e && e.name) || 'error'))
+          setTimeout(function () { if (token === loadToken) fetchLyric() }, 1200 * tries)
+          return
+        }
+        dlog('lyric:fail', ((e && e.name) || 'error'))
+        S.lyric = []
+        emit('lyric', -1)
+      })
+    }
+    fetchLyric()
   }
 
   /* ---------------- 播放控制 ---------------- */
@@ -799,6 +815,10 @@
   }
 
   function toggle() {
+    /* v67（build-28）：记录"最后一次用户主动播放/暂停"的时间。
+       app.js 回前台自愈时用它区分「系统在锁屏时掐断」和「用户自己按了暂停」，
+       只有前者才自动续播，绝不覆盖用户的暂停意图。 */
+    S.lastToggleAt = Date.now()
     if (!S.queue.length) return
     if (S.index < 0) { playAt(0); return }
     if (!liveEl.src) { playAt(S.index, { bypass: true }); return }
@@ -1129,6 +1149,13 @@
     get el() { return liveEl },
     /* v65：歌词/进度直接向这里取时间，绕开 4Hz timeupdate 的滞后 */
     now: audibleTime,
+    /* v67（build-28）：回前台自愈时按当前歌曲重拉一次歌词（当前 loadToken 一致，不会打乱切歌） */
+    reloadLyric: function () {
+      var song = S.queue[S.index]
+      if (!song) return false
+      buildLyric(song, loadToken)
+      return true
+    },
     get audibleEl() { return audibleEl() },
     /* v65：歌词不同步的自检口径（真机上用 console 调 Player.lyricDiag() 一眼看出卡在哪层） */
     lyricDiag: function () {

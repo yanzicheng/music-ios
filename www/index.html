@@ -39,6 +39,7 @@
 <link rel="stylesheet" href="css/v61.css">
   <link rel="stylesheet" href="css/v62.css">
 <link rel="stylesheet" href="css/v66.css">
+<link rel="stylesheet" href="css/v67.css">
 </head>
 <body>
 
@@ -128,7 +129,8 @@
       <div class="mini-cover"><img id="miniCover" alt="" loading="lazy"></div>
       <div class="mini-info">
         <div class="mini-name" id="miniName">未在播放</div>
-        <div class="mini-singer" id="miniSinger">选择一首歌开始</div>
+        <!-- v67（build-28）：迷你条第二行拆成「歌手 · 当前歌词」，首页/列表页也能看到正在唱的那句 -->
+        <div class="mini-singer" id="miniSinger"><span class="ms-singer">选择一首歌开始</span><span class="ms-dot" id="miniDot" hidden>·</span><span class="ms-lyric" id="miniLyric"></span></div>
       </div>
     </div>
     <button class="mini-btn" id="miniPrev" type="button" data-act="prev-song" aria-label="上一首"><svg class="icon"><use href="#i-prev"></use></svg></button>
@@ -362,11 +364,6 @@
     </div>
 
     <div class="sp-pane" id="paneFx" hidden>
-      <!-- v66（build-27）：默认关闭音效，先保后台/锁屏可用；开启前把代价讲清楚 -->
-      <div class="fx-warn" id="fxWarn">
-        <b>本版本默认关闭音效</b>
-        <span>默认走系统原生播放通道，后台与锁屏播放最稳。开启音效后声音改由 Web Audio 处理，<b>退到后台或黑屏可能被系统中断</b>，遇此情况关掉下方开关即可恢复。</span>
-      </div>
       <div class="fx-switch-row">
         <div class="fx-switch-txt">
           <b>音效开关</b>

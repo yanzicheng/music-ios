@@ -1,0 +1,66 @@
+/* ===========================================================
+   v67（build-28）
+   1) 首页/列表页迷你条第二行改为「歌手 · 当前歌词」
+   2) 视口高度改由 JS 实测写入 --app-vh，修复锁屏/解锁后 100dvh 取值错误
+      导致的播放页布局变形（封面挤压、歌词区塌陷）
+   =========================================================== */
+
+/* ---------------- ① 迷你条歌词行 ---------------- */
+#mini .mini-singer,
+#mini.idle .mini-singer {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+#mini .mini-singer .ms-singer {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#mini .mini-singer .ms-dot {
+  flex: 0 0 auto;
+  opacity: .55;
+  font-size: 10px;
+}
+#mini .mini-singer .ms-lyric {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #5b6472;
+}
+#mini.playing .mini-singer .ms-lyric { color: #2f3742; }
+#mini.idle .mini-singer .ms-lyric { display: none; }
+
+/* ---------------- ② 视口高度统一口径 ---------------- */
+/* JS 在启动、旋转、回前台、键盘/锁屏后都会实测写入 --app-vh（px）。
+   一旦写入成功就覆盖 dvh/vh，避免 WKWebView 在锁屏解锁后上报旧值。 */
+html {
+  --app-vh: 100vh;
+}
+#player,
+#soundPanel {
+  height: var(--app-vh) !important;
+  max-height: var(--app-vh) !important;
+}
+#player .p-wrap {
+  height: 100% !important;
+  max-height: var(--app-vh) !important;
+}
+/* 封面尺寸随实测高度收缩，锁屏回来不会把歌词区挤成 0 高 */
+#player .disc-wrap {
+  width: min(66vw, 288px, calc(var(--app-vh) - 250px)) !important;
+  min-width: 120px;
+  max-height: 100%;
+}
+/* 歌词区兜底最小高度：任何情况下都不允许被压成一条缝（旧表现＝整屏只剩"暂无歌词"） */
+#player #lyricWrap,
+#player .lyric-wrap {
+  min-height: 76px;
+  flex: 1 1 auto;
+}

@@ -2614,7 +2614,14 @@
     mini.setAttribute('aria-hidden', 'false')
     $('#miniCover').src = song && song.img ? API.mediaUrl(song.img, API.coverPx(48, 160)) : DEFAULT_COVER_MINI
     $('#miniName').textContent = has ? (song.name || '未知歌曲') : '未在播放'
-    $('#miniSinger').textContent = has ? (song.singer || '未知歌手') : '选择一首歌开始'
+    /* v67（build-28）：第二行改为「歌手 · 当前歌词」，首页/列表页不开播放页也能看到正在唱的那句 */
+    var sgr = $('#miniSinger')
+    if (sgr) {
+      var sgrTxt = sgr.querySelector('.ms-singer')
+      if (sgrTxt) sgrTxt.textContent = has ? (song.singer || '未知歌手') : '选择一首歌开始'
+      else sgr.textContent = has ? (song.singer || '未知歌手') : '选择一首歌开始'
+    }
+    syncMiniLyric()
     $('#miniPlay').innerHTML = ico(st.playing ? 'i-pause' : 'i-play')
     /* v3.6：上一首可点性 + 纯图标小红心（实心红=已喜欢） */
     var pv = $('#miniPrev')
@@ -2627,6 +2634,23 @@
       fav.innerHTML = ico(favOn ? 'i-heart-fill' : 'i-heart')
     }
     renderMiniBall()
+  }
+
+  /* v67（build-28）：迷你条歌词回显。
+     Player 的行索引在 player.js 的 200ms 独立时钟里推进，换行时 emit('lyric')，
+     这里只消费事件、不自己算时间，避免两套时钟再次错位。 */
+  function syncMiniLyric() {
+    var line = $('#miniLyric')
+    var dot = $('#miniDot')
+    if (!line) return
+    var st = Player.state || {}
+    var list = st.lyric || []
+    var i = typeof st.lyricIndex === 'number' ? st.lyricIndex : -1
+    var cur = (i >= 0 && list[i]) ? (list[i].text || list[i].txt || '') : ''
+    cur = String(cur).replace(/\s+/g, ' ').trim()
+    if (line.textContent !== cur) line.textContent = cur
+    line.hidden = !cur
+    if (dot) dot.hidden = !cur
   }
 
   /* ---------------- 我的页：漂浮播放球（v3.16） ----------------
@@ -3010,19 +3034,37 @@
   }
 
   /** rAF 主循环：只在播放页可见且正在播放时推进，其余情况自动空转 */
+  var kSeek = { t: -1 }
+  /* v67（build-28）：快进/拖动进度后歌词"跟不上、对不上唱的部分"。
+     旧实现只按当前时间找行，但跳转后行号是瞬间跳变的：逐字填充的几何缓存还是旧行、
+     居中滚动还要走 180ms 缓动，视觉上就慢一两行。这里记住上一帧时间，单帧位移超过 1.2s
+     即判定为用户跳转，立即清缓存并让滚动直接到位置（不做缓动），同步也算一次即时对齐。 */
+  function detectSeekJump(t) {
+    var prev = kSeek.t
+    kSeek.t = t
+    if (prev < 0) return false
+    if (Math.abs(t - prev) < 1.2) return false
+    karaokeReset()
+    /* 借 dragUntil 让 scrollLyricTo 走"直接跳位"分支，避免缓动把歌词甩在后面 */
+    karaoke.dragUntil = Date.now() + 260
+    return true
+  }
+
   function karaokeFrame() {
     karaoke.raf = requestAnimationFrame(karaokeFrame)
     var onSwipe = document.body.getAttribute('data-tab') === 'swipe'
     var pl = $('#player')
     var onPlayer = !!(pl && pl.classList.contains('open'))
-    if (!onPlayer && !onSwipe) return
+    if (!onPlayer && !onSwipe) { kSeek.t = -1; return }
     /* v65：取"真正出声"的元素（后台直出时是 bgEl，回前台是 liveEl），歌词不再读错元素 */
     var a = Player.audibleEl || Player.el || Player.audio
     if (!a || a.paused || !isFinite(a.currentTime)) return
+    var jumped = detectSeekJump(a.currentTime)
     if (onPlayer) syncKaraoke(Player.state, a.currentTime)
     /* v5.7：翻页动画期间不推进逐字跟唱——纸页正在转，歌词被盖住看不见，
        但每帧的全行 class 切换与字形测量会抢动画帧预算。动画结束后 flipTo 会补一次同步。 */
     if (onSwipe && !flip.busy) syncSwipeKaraoke(Player.state, a.currentTime)
+    if (jumped) { try { DiagLog.log('seek', 'jump t=' + (Math.round(a.currentTime * 10) / 10)) } catch (e) {} }
   }
   karaoke.raf = requestAnimationFrame(karaokeFrame)
 
@@ -4103,10 +4145,8 @@
     if (!st) return
     var on = AudioFX.setEnabled(!st.enabled)
     if (on) {
-      /* v66（build-27）：音效要让 <audio> 进 Web Audio 图，iOS 上会削弱后台/锁屏播放。
-         这条提示是兜底策略的一部分 —— 用户有权知道"开了音效可能丢后台"，而不是撞 bug。 */
-      toast('音效已开启：后台播放可能中断，如遇停止请关闭音效')
-      try { localStorage.setItem('fxWarned.v66', '1') } catch (e) {}
+      /* v67（build-28）：启动弹窗已按要求去掉，只在用户主动开启音效时给一句轻提示 */
+      toast('音效已开启')
     } else {
       toast('音效已关闭（原声直通）')
     }
@@ -4154,25 +4194,8 @@
     })
   }
 
-  /* 首次进入提示：只在第一次弹，之后不再打扰（本地标记） */
-  function maybeFxWarn() {
-    var done = false
-    try { done = localStorage.getItem('fxWarned.v66') === '1' } catch (e) {}
-    if (done) return
-    setTimeout(function () {
-      try {
-        sheetOpen('关于音效与后台播放',
-          '<div class="diag-done">' +
-          '<div class="diag-tip">本版本<b>默认关闭音效</b>，声音直接走系统原生播放通道，后台与锁屏播放最稳。</div>' +
-          '<div class="diag-tip">在「音质与音效 → 音效」里手动开启后，声音会改由 Web Audio 处理，' +
-          '<b>此时退到后台或黑屏可能被系统中断</b>。iOS 上音频图一旦建立就无法拆除，所以关掉开关后' +
-          '<b>需要重启 App</b> 才能彻底回到原生直出通道。</div>' +
-          '<div class="diag-tip">若仍有异常，请到「音质与音效 → 诊断」点<b>导出诊断日志</b>，把文件发回来。</div>' +
-          '</div>')
-        try { localStorage.setItem('fxWarned.v66', '1') } catch (e) {}
-      } catch (e) {}
-    }, 1200)
-  }
+  /* v67（build-28）：启动即弹的「关于音效与后台播放」提示已按要求整块移除。
+     调试入口仍在「音质与音效 → 诊断」，由用户主动点开。 */
 
   function fxToggleR128() {
     var st = fxState()
@@ -5132,7 +5155,11 @@
       renderPlayerState()
     })
     Player.on('progress', renderProgress)
-    Player.on('lyric', renderLyric)
+    Player.on('lyric', function (i) {
+      renderLyric(i)
+      /* v67（build-28）：首页迷你条歌词行随当前行刷新 */
+      try { syncMiniLyric() } catch (e) {}
+    })
     Player.on('quality', function (q, kind) {
       /* kind: 'requested' 用户选的档位 / 'real' 音频流实测结果 */
       var cq = $('#cellQuality')
@@ -5205,6 +5232,100 @@
      否则 bindActions/bindPlayer 里一旦抛错，原生层会认为页面没有 __onBackPress */
   window.__onBackPress = handleBackPress
 
+  /* ---------------- v67（build-28）：锁屏/黑屏回来自愈 ----------------
+     真机表现：息屏暂停后再亮屏打开 App，播放页整体被压扁、歌词区只剩"暂无歌词"，
+     必须退后台重开才恢复。两处根因分别在布局口径和歌词请求：
+     ① WKWebView 在锁屏/解锁后 dvh 会给出锁屏期间的错误高度，CSS 一旦算错不会自行重算；
+     ② 回前台瞬间本地 Node 服务尚在唤醒，首次歌词请求失败就被定格成"暂无歌词"。
+     这里：实测 innerHeight 写入 --app-vh 兜住布局；重绘 + 歌词补拉兜住空歌词。 */
+  var vpLast = 0
+  function applyViewportFix(reason) {
+    var h = 0
+    /* 输入法弹出会把 visualViewport 压矮，此时不能把 --app-vh 写小，否则播放页会被压扁 */
+    try {
+      var ae = document.activeElement
+      var tag = ae && ae.tagName ? String(ae.tagName).toUpperCase() : ''
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+    } catch (e0) {}
+    try {
+      var vv = window.visualViewport
+      h = Math.round((vv && vv.height) ? vv.height : (window.innerHeight || 0))
+    } catch (e) { h = 0 }
+    if (!h || h < 240) return
+    if (reason !== 'boot' && Math.abs(h - vpLast) < 1) return
+    vpLast = h
+    try { document.documentElement.style.setProperty('--app-vh', h + 'px') } catch (e) {}
+    try { DiagLog.log('viewport', 'h=' + h + ' why=' + reason) } catch (e) {}
+  }
+
+  var lyricRetryAt = 0
+  function recoverUi(reason) {
+    applyViewportFix(reason)
+    try { karaokeReset() } catch (e) {}
+    try { renderLyric(Player.state.lyricIndex) } catch (e) {}
+    try { renderProgress() } catch (e) {}
+    try { renderPlayerState() } catch (e) {}
+    try { renderMini() } catch (e) {}
+    var st = Player.state || {}
+    /* 有歌在放但歌词为空：补拉一次，8 秒内不重复拉，避免回前台抖动时打爆本地服务 */
+    if (Player.current && !(st.lyric && st.lyric.length) && !st.loading && Date.now() - lyricRetryAt > 8000) {
+      lyricRetryAt = Date.now()
+      try { if (typeof Player.reloadLyric === 'function') Player.reloadLyric() } catch (e) {}
+    }
+    try { DiagLog.log('recover', 'why=' + reason + ' lines=' + ((st.lyric && st.lyric.length) || 0) + ' vh=' + vpLast) } catch (e) {}
+  }
+
+  /* 后台被系统掐断的自动续播：只在"进后台时还在播、且用户此后没手动按过暂停"时执行 */
+  var hiddenAt = 0
+  var hiddenPlaying = false
+  function tryResumeAfterHidden() {
+    var st = Player.state || {}
+    if (!hiddenPlaying) return
+    if (Date.now() - hiddenAt < 800) return
+    if (st.playing) return
+    var lastToggle = st.lastToggleAt || 0
+    if (lastToggle >= hiddenAt) return
+    var el = Player.audibleEl
+    if (!el || !el.paused) return
+    try {
+      Player.toggle()
+      DiagLog.log('resume', 'auto after hidden ' + Math.round((Date.now() - hiddenAt) / 1000) + 's')
+      toast('已自动恢复播放')
+    } catch (e) {}
+  }
+
+  function bindResumeRecovery() {
+    if (window.__resumeBound) return
+    window.__resumeBound = true
+    var onVis = function (why) {
+      if (document.visibilityState === 'hidden' || document.hidden) {
+        hiddenAt = Date.now()
+        hiddenPlaying = !!(Player.state && Player.state.playing)
+        try { DiagLog.log('lifecycle', 'hidden playing=' + (hiddenPlaying ? 1 : 0)) } catch (e) {}
+        return
+      }
+      recoverUi(why || 'visible')
+      tryResumeAfterHidden()
+      hiddenPlaying = false
+    }
+    document.addEventListener('visibilitychange', function () {
+      onVis(document.visibilityState === 'hidden' ? 'hidden' : 'visible')
+    })
+    window.addEventListener('pageshow', function () { recoverUi('pageshow') })
+    window.addEventListener('resize', function () { applyViewportFix('resize') })
+    window.addEventListener('orientationchange', function () {
+      setTimeout(function () { recoverUi('orientation') }, 220)
+    })
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', function () { applyViewportFix('vv-resize') })
+    }
+    /* Cordova：从后台真正回到前台（比 visibilitychange 更可靠） */
+    if (window.document && document.addEventListener) {
+      try { document.addEventListener('resume', function () { recoverUi('cordova-resume'); tryResumeAfterHidden() }, false) } catch (e) {}
+      try { document.addEventListener('pause', function () { hiddenAt = Date.now(); hiddenPlaying = !!(Player.state && Player.state.playing) }, false) } catch (e) {}
+    }
+  }
+
   /* ---------------- 启动 ---------------- */
   function boot() {
     /* 单点绑定失败不能拖垮整个启动流程（尤其是返回键钩子） */
@@ -5228,9 +5349,11 @@
     renderPlayMode()
     renderSoundBadges()
 
-    /* v66（build-27）：版本号回显 + 首次进入的音效/后台提示 */
+    /* v67（build-28）：版本号回显；启动提示弹窗已移除。视口高度实测 + 回前台自愈在此挂载 */
     try { renderDiagCard() } catch (e4) { if (window.console) console.warn('[boot] diag: ' + e4) }
-    try { maybeFxWarn() } catch (e5) { if (window.console) console.warn('[boot] fxwarn: ' + e5) }
+    try { applyViewportFix('boot') } catch (e6) { if (window.console) console.warn('[boot] vh: ' + e6) }
+    try { bindResumeRecovery() } catch (e5) { if (window.console) console.warn('[boot] resume: ' + e5) }
+    try { syncMiniLyric() } catch (e7) {}
 
     Player.init().then(function () {
       renderPlayMode()
