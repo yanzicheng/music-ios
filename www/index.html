@@ -38,6 +38,7 @@
 <link rel="stylesheet" href="css/v60.css">
 <link rel="stylesheet" href="css/v61.css">
   <link rel="stylesheet" href="css/v62.css">
+<link rel="stylesheet" href="css/v66.css">
 </head>
 <body>
 
@@ -116,6 +117,8 @@
         </div>
       </header>
       <div class="scroll" id="mineScroll"></div>
+      <!-- v66（build-27）：版本号常驻可见，便于用户确认装的是哪一版 -->
+      <div class="mine-ver" id="topVersion">loading</div>
     </section>
 
   </main>
@@ -359,6 +362,11 @@
     </div>
 
     <div class="sp-pane" id="paneFx" hidden>
+      <!-- v66（build-27）：默认关闭音效，先保后台/锁屏可用；开启前把代价讲清楚 -->
+      <div class="fx-warn" id="fxWarn">
+        <b>本版本默认关闭音效</b>
+        <span>默认走系统原生播放通道，后台与锁屏播放最稳。开启音效后声音改由 Web Audio 处理，<b>退到后台或黑屏可能被系统中断</b>，遇此情况关掉下方开关即可恢复。</span>
+      </div>
       <div class="fx-switch-row">
         <div class="fx-switch-txt">
           <b>音效开关</b>
@@ -483,6 +491,17 @@
         <button class="fx-save" type="button" data-act="fx-save">保存为自定义预设</button>
         <div class="fx-chips fx-custom" id="fxCustom"></div>
       </div>
+
+      <!-- v66（build-27）：诊断区。构建号/提交号常驻，日志可导出成文件带回。 -->
+      <div class="fx-section diag-sec">
+        <div class="fx-h">诊断 <span class="fx-h-sub" id="diagCount">0 条</span></div>
+        <div class="diag-row"><b>构建</b><span id="diagVersion">loading</span></div>
+        <div class="diag-note">内存环形缓冲，最多保留 500 条事件（可见性、媒体事件、AudioContext、前后台切换、seek 与响应码、时钟差、原生回调）。出问题时请复现后立即导出，日志不会持久化到磁盘，重启 App 即清空。</div>
+        <div class="diag-btns">
+          <button class="fx-mini" type="button" data-act="diag-export">导出诊断日志</button>
+          <button class="fx-mini" type="button" data-act="diag-refresh">刷新计数</button>
+        </div>
+      </div>
     </div>
   </div>
 </section>
@@ -518,6 +537,9 @@
 <!-- iOS 基址优先探测（127.0.0.1:34200），必须在 api.js 之前 -->
 <script src="js/api-base.js"></script>
 <script src="js/api.js"></script>
+<!-- v66（build-27）：构建信息与真机诊断日志，必须早于 player.js / audiofx.js 加载 -->
+<script src="js/build-info.js"></script>
+<script src="js/diaglog.js"></script>
 <script src="js/audiofx.js"></script>
 <script src="js/player.js"></script>
 <script src="js/app.js"></script>

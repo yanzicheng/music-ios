@@ -133,17 +133,25 @@
     loud:  { name: '响度', glue: 0.85, sat: 0.85, air: 0.83, width: 1.00, presence: 1.0, presenceFreq: 3000, makeup: 2.4 },
   }
 
-  /* v62：母带总线改为默认开启（默认风格仍为 clear，着色极轻：低频单声道化 + 少量空气感）。
-     旧版本（v60/v61）母带默认关闭，升级时必须按"有没有人工修改痕迹"决定是否沿用新默认：
-       · userSet === true            —— 用户在 UI 里手动开关过母带，完全尊重其选择
-       · 老配置无 userSet 但有痕迹    —— 视为人工选择（开过、换过风格、动过滑杆），保留其 on 值
-       · 老配置无 userSet 且无痕迹    —— 迁移到新默认（开启），这是本次改版的主目标 */
-  var MASTER_DEFAULT_ON = true
-  var AUDIOFX_CFG_VER = 2
+  /* v66（build-27 兜底止血）：母带总线与音效链**默认关闭**，改为用户手动开启（opt-in）。
+     起因：build-25 / build-26 两轮都是在"音效链默认开启"的前提下打补丁（原生 AVAudioSession
+     重激活、bgEl 后台直出、服务端 Range 严格化、200ms 独立歌词时钟），真机上
+     「快进卡顿 / 歌词跟不上 / 黑屏暂停 / 退后台暂停」四个问题一个都没消失。
+     既然两轮推定的根因都不成立，就先把最可疑的大前提撤掉：音效链一旦建链，
+     <audio> 就被 createMediaElementSource 摘进 Web Audio 图（不可逆），而 WKWebView
+     进后台会挂起/中断 AudioContext —— 主元素的声音只剩这条被挂起的图可走。
+     所以默认状态改为"根本不建链"，首装直出原生媒体元素；要音效的用户自己打开，
+     打开时会明确提示"开启音效后后台播放可能中断"。
+     迁移原则：**绝不覆盖用户此前的显式选择**（见 load() 里的 userSet / 痕迹判定）。 */
+  var FX_DEFAULT_ON = false
+  var MASTER_DEFAULT_ON = false
+  var AUDIOFX_CFG_VER = 3
 
   var cfg = {
-    /* v62：音效链默认开启，否则母带默认开启在"音效链没建"的情况下也不会生效 */
-    enabled: MASTER_DEFAULT_ON,
+    /* v66：音效链默认关闭，首装走原生媒体元素直出（不创建 AudioContext） */
+    enabled: FX_DEFAULT_ON,
+    /* v66：用户是否在 UI 里手动开/关过音效链。一旦为 true，后续升级永不覆盖 */
+    userSet: false,
     cfgVer: AUDIOFX_CFG_VER,
     preset: 'original',
     eq: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -159,7 +167,7 @@
     fade: 0,
     rate: 1,
     customPresets: {},
-    /* v60 母带总线：on 开关 + 风格预设 + 四个归一量参数（0~1）；v62 起默认开启 */
+    /* v60 母带总线：on 开关 + 风格预设 + 四个归一量参数（0~1）；v66 起默认关闭（opt-in） */
     mastering: {
       on: MASTER_DEFAULT_ON,
       userSet: false,
@@ -242,6 +250,8 @@
   function cloneCfg() {
     return {
       enabled: !!cfg.enabled,
+      /* v66：持久化"用户手动开关过"的标记，否则下次升级会把他自己设的开关当默认值冲掉 */
+      userSet: !!cfg.userSet,
       cfgVer: AUDIOFX_CFG_VER,
       preset: cfg.preset,
       eq: cfg.eq.slice(),
@@ -402,6 +412,13 @@
   }
 
   /* ---------------- 建链（一次性） ---------------- */
+  /* v66：音频图状态也进诊断日志。AudioContext 被挂起是"声音没了"最直接的黑匣子，
+     但它在真机上不看日志根本发现不了，所以建链、状态变化、resume 失败都留痕。 */
+  function fxlog(tag, msg) {
+    try { if (window.DiagLog) DiagLog.add(tag, msg) } catch (e) {}
+  }
+  var lastCtxState = ''
+
   function build() {
     if (attached || !audioEl) return attached
     var AC = window.AudioContext || window.webkitAudioContext
@@ -875,17 +892,26 @@
       /* v62：默认开链后 AudioContext 可能因自动播放策略仍是 suspended，
          等它真正进入 running 时再下发一次参数，避免"面板已开但实际没生效"。 */
       try {
+        lastCtxState = ctx.state
         ctx.onstatechange = function () {
+          var before = lastCtxState
+          lastCtxState = ctx ? ctx.state : 'none'
+          if (before !== lastCtxState) {
+            fxlog('ctx', 'state ' + before + ' -> ' + lastCtxState + ' rate=' + (ctx ? ctx.sampleRate : 0))
+          }
           if (ctx && ctx.state === 'running') {
             try { apply() } catch (e) {}
           }
         }
       } catch (e) {}
+      fxlog('ctx', 'build ok state=' + ctx.state + ' rate=' + ctx.sampleRate + ' src=' +
+        (audioEl ? (String(audioEl.currentSrc || audioEl.src || '').slice(0, 60)) : '-'))
       startMetering()
       apply()
       return true
     } catch (e) {
       console.warn('[AudioFX] 建链失败，回退原生播放', e)
+      fxlog('ctx', 'build fail ' + ((e && e.message) ? String(e.message).slice(0, 80) : e))
       attached = false
       return false
     }
@@ -894,7 +920,13 @@
   function resume() {
     if (!ctx) return
     if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-      ctx.resume().catch(function () {})
+      try {
+        if (window.DiagLog && DiagLog.addT) DiagLog.addT('ctxresume', 3000, 'ctx', 'resume() from suspended')
+        else fxlog('ctx', 'resume() from suspended')
+      } catch (e) {}
+      ctx.resume().catch(function (e) {
+        fxlog('ctx', 'resume fail ' + ((e && e.name) ? e.name : 'unknown'))
+      })
     }
   }
 
@@ -1444,37 +1476,50 @@
           air: clamp(sm.air === undefined ? MASTER_PRESETS[smp].air : sm.air, 0, 1),
           width: clamp(sm.width === undefined ? MASTER_PRESETS[smp].width : sm.width, 0, 1),
         }
-        /* v62：母带默认开启的配置兼容，按四级判定：
-             1) userSet === true —— 用户在 v62+ 手动开/关过母带，永久尊重其选择
-             2) cfgVer >= 2     —— 已是新版本配置，按存储值（缺字段才回落默认）
-             3) 老配置但有痕迹   —— 换过风格或动过滑杆（值偏离 clear 默认），视为人工调过母带，
-                                   保留其存下的 on（尤其"曾手动关掉"必须保持关闭）
-             4) 其余为老配置    —— v60/v61 母带默认就是关闭，on:false 只是默认值而非用户意图，
-                                   因此统一迁移到新默认（开启）；老配置里用户主动开启过的
-                                   （on:true）结果同样为开启，与旧行为一致。 */
+        /* v66：默认开关从"开"改成"关"，迁移绝不能把用户自己设过的状态冲掉。判定顺序：
+             1) userSet === true（音效链或母带任一处手动开关过）—— 永久尊重用户，一律按存储值
+             2) cfgVer >= 3 —— 已是新版本配置，按存储值（缺字段才回落默认=关）
+             3) 老配置但有调过痕迹（换过预设 / 动过 EQ、宽度、低音、激励、空间、响度、母带参数）
+                —— 视为人工设置过音效，保留其存下的 enabled 与母带 on，
+                   尤其"曾经开着"的用户不该被这次改版静默关掉
+             4) 其余老配置/首装 —— 迁移到新默认（关），这是本次兜底止血的主目标 */
         var savedVer = Number(saved.cfgVer) || 0
-        var userSet = sm.userSet === true
+        var userSet = sm.userSet === true || saved.userSet === true
         var touched = false
         if (sm.preset && MASTER_PRESETS[sm.preset] && sm.preset !== 'clear') touched = true
         ;['glue', 'sat', 'air', 'width'].forEach(function (k) {
           if (sm[k] !== undefined && Math.abs(Number(sm[k]) - MASTER_PRESETS.clear[k]) > 0.001) touched = true
         })
-        cfg.mastering.userSet = userSet
+        /* 音效链本身的调音痕迹：任何非出厂参数都说明用户动过音效 */
+        if (saved.preset && saved.preset !== 'original') touched = true
+        if (Array.isArray(saved.eq) && saved.eq.some(function (v) { return Math.abs(Number(v) || 0) > 0.001 })) touched = true
+        ;['width', 'bass', 'exciter', 'spatial'].forEach(function (k) {
+          if (Math.abs(Number(saved[k]) || 0) > 0.001) touched = true
+        })
+        if (saved.r128 === true || saved.smartVolume === true) touched = true
+        if (Number(saved.fade) > 0) touched = true
+        if (saved.rate !== undefined && Math.abs(Number(saved.rate) - 1) > 0.001) touched = true
+        if (Object.keys(cfg.customPresets).length) touched = true
+
+        cfg.userSet = userSet
+        cfg.mastering.userSet = sm.userSet === true
         if (userSet) {
-          cfg.mastering.on = !!sm.on
+          /* 用户显式开关过：存储值是唯一事实，缺字段才用出厂默认 */
+          cfg.enabled = saved.enabled === undefined ? FX_DEFAULT_ON : !!saved.enabled
+          cfg.mastering.on = sm.on === undefined ? MASTER_DEFAULT_ON : !!sm.on
         } else if (savedVer >= AUDIOFX_CFG_VER) {
+          cfg.enabled = saved.enabled === undefined ? FX_DEFAULT_ON : !!saved.enabled
           cfg.mastering.on = sm.on === undefined ? MASTER_DEFAULT_ON : !!sm.on
         } else if (touched) {
+          cfg.enabled = !!saved.enabled
           cfg.mastering.on = !!sm.on
         } else {
+          cfg.enabled = FX_DEFAULT_ON
           cfg.mastering.on = MASTER_DEFAULT_ON
         }
-        /* 老配置升级时，若母带被新默认打开而音效链还关着（v60/v61 默认关），一并打开；
-           新版配置则尊重用户对音效链的开关，不再强行打开（否则关掉音效链重启会被复位） */
-        if (!userSet && savedVer < AUDIOFX_CFG_VER && cfg.mastering.on && !cfg.enabled) cfg.enabled = true
-        migrated = savedVer < AUDIOFX_CFG_VER || sm.userSet === undefined
+        migrated = savedVer < AUDIOFX_CFG_VER || sm.userSet === undefined || saved.userSet === undefined
       } else {
-        /* 没有历史配置（首次安装）：直接用新默认 */
+        /* 没有历史配置（首次安装）：直接用新默认 —— 音效关，直出原生媒体元素 */
         migrated = true
       }
       if (audioEl && cfg.enabled) { build(); resume(); apply() }
@@ -1494,6 +1539,8 @@
     /** 开启/关闭音效（首次开启会建链，必须在点击里调用） */
     setEnabled: function (on) {
       cfg.enabled = !!on
+      /* v66：用户在 UI 里动过这个开关，之后任何版本的默认值都不许覆盖他 */
+      cfg.userSet = true
       if (cfg.enabled) {
         build()
         resume()
@@ -1508,6 +1555,7 @@
       cfg.mastering.on = !!on
       /* v62：记下"用户手动开/关过"，后续升级不再覆盖他的选择 */
       cfg.mastering.userSet = true
+      cfg.userSet = true
       /* 母带只能在音效链里生效：单独打开母带时自动把音效链一并打开，语义更直观 */
       if (cfg.mastering.on && !cfg.enabled) cfg.enabled = true
       if (cfg.enabled) { build(); resume() }
@@ -1764,6 +1812,9 @@
         ready: !!(attached && ctx && ctx.state === 'running'),
         ctx: ctx ? ctx.state : 'none',
         enabled: !!cfg.enabled,
+        /* v66：attached 表示音频图已建（不可逆）；enabled 只是逻辑开关 */
+        attached: !!attached,
+        userSet: !!cfg.userSet,
         bypassed: bypassed,
         ctxRate: ctx ? ctx.sampleRate : 0,
         stream: {

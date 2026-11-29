@@ -33,6 +33,15 @@
   var bgBound = false       // 前后台事件是否已绑定
   var liveEl = audio        // 当前真正在播、且被所有控制入口操作的元素
 
+  /* v66（build-27 可观测）：真机诊断埋点统一入口。
+     日志对象由 diaglog.js 提供（环形缓冲 500 条），缺失时静默降级，绝不影响播放。 */
+  function dlog(tag, msg) {
+    try { if (window.DiagLog) DiagLog.add(tag, msg) } catch (e) {}
+  }
+  function dsnap(label) {
+    try { if (window.DiagLog) DiagLog.snap(label) } catch (e) {}
+  }
+
   var URL_TTL = 8 * 60 * 1000      // 与服务端 getMusicUrl 的 URL_TTL 对齐
   /* v3.19：前端兜底超时跟服务端 DEADLINE(7s) 走。旧值 6s 比服务端 15s 短太多，
      慢歌还在服务端对冲解析时前端就先判"解析超时"并切歌，这就是"歌没坏却被跳过"的根因。 */
@@ -165,6 +174,8 @@
     bgEl.preload = 'auto'
     bgEl.setAttribute('playsinline', 'playsinline')
     bindAudioEl(bgEl)
+    /* v66：直出元素同样进诊断日志（该元素没有 DOM id，只能在这里登记） */
+    try { if (window.DiagLog) DiagLog.bindEl(bgEl, 'bg') } catch (e) {}
     return bgEl
   }
 
@@ -232,20 +243,31 @@
    * startPlaying=true 表示当前并未在播（用户从锁屏/通知栏点播放），由本函数负责起播
    */
   function toBackground(startPlaying) {
-    if (bgMode) return
-    if (!fxCaptured()) return
-    if (!startPlaying && !S.playing) return
-    if (!(audio.currentSrc || audio.src)) return
+    if (bgMode) { dlog('bg:switch', 'skip=already-bg'); return }
+    /* v66 兜底后音效默认关闭，"主元素没被音频图接管"就不再需要切通道；
+       跳过原因也记日志：真机上一眼能看出本次走的是直出还是压根没切 */
+    if (!fxCaptured()) {
+      dlog('bg:switch', 'skip=no-fx-capture playing=' + (S.playing ? 1 : 0) +
+        ' fx=' + (window.AudioFX && AudioFX.isAttached ? (AudioFX.isAttached() ? 'attached' : 'off') : 'none'))
+      return
+    }
+    if (!startPlaying && !S.playing) { dlog('bg:switch', 'skip=not-playing'); return }
+    if (!(audio.currentSrc || audio.src)) { dlog('bg:switch', 'skip=no-src'); return }
     var el = moveSrcTo(ensureBgEl())
-    if (!el) { liveEl = audio; return }
+    if (!el) { liveEl = audio; dlog('bg:switch', 'fail=moveSrcTo'); return }
     bgMode = true
+    dlog('bg:switch', 'to=bg startPlaying=' + (startPlaying ? 1 : 0) +
+      ' pos=' + (Math.round((audio.currentTime || 0) * 100) / 100) +
+      ' src=' + String(audio.currentSrc || audio.src || '').slice(0, 60))
     var pr
     try { pr = el.play() } catch (e) { pr = null }
-    var rollback = function () {
+    var rollback = function (err) {
       /* 后台起播被策略拒绝：回滚到前台通道，绝不留下"半切"的坏状态 */
       bgMode = false
       liveEl = audio
       try { el.pause() } catch (e) {}
+      dlog('bg:switch', 'rollback ' + ((err && err.name) ? err.name : 'play-failed'))
+      dsnap('bg-rollback')
     }
     if (pr && pr.then) {
       pr.then(function () {
@@ -272,10 +294,11 @@
       }
       armSeek(audio, pos)
       ensureFx()
+      dlog('bg:switch', 'to=main pos=' + (Math.round(pos * 100) / 100) + ' wasPlaying=' + (wasPlaying ? 1 : 0))
       if (wasPlaying) {
         try {
           var pr = audio.play()
-          if (pr && pr.catch) pr.catch(function () {})
+          if (pr && pr.catch) pr.catch(function (e) { dlog('play:reject', 'fg-resume ' + ((e && e.name) || 'unknown')) })
         } catch (e) {}
       }
     }
@@ -793,8 +816,15 @@
       return
     }
     ensureFx()
+    dlog('play', 'call hidden=' + (isHidden() ? 1 : 0) + ' bgMode=' + (bgMode ? 1 : 0) +
+      ' t=' + (Math.round((liveEl.currentTime || 0) * 100) / 100) + ' src=' +
+      String(liveEl.currentSrc || liveEl.src || '').slice(0, 60))
     liveEl.play().catch(function (e) {
       var name = (e && e.name) || ''
+      /* v66：起播被拒（NotAllowedError 等）是"后台/黑屏没声"最硬的证据，必须留痕 */
+      dlog('play:reject', name + ' ' + ((e && e.message) ? String(e.message).slice(0, 80) : '') +
+        ' hidden=' + (isHidden() ? 1 : 0) + ' bgMode=' + (bgMode ? 1 : 0))
+      dsnap('play-reject')
       if (/NotAllowed/i.test(name)) {
         emit('error', '请再点一次播放')
         return
@@ -854,6 +884,14 @@
        已就绪就直接写 currentTime，不重建节点、不动 src、不动音频图。 */
     seekGuard.target = t
     seekGuard.until = Date.now() + 1500
+    /* v66：seek 埋点。真机上"快进卡住"到底是没发请求、请求 416、还是解码没跟上，
+       只有把"从哪 seek 到哪、元素就绪状态、之后何时 playing"连起来看才能判断；
+       请求侧的 206/416 由 server/index.js 记在原生日志里，导出时合并。 */
+    dlog('seek', 'from=' + (Math.round((el ? (el.currentTime || 0) : 0) * 100) / 100) +
+      ' to=' + (Math.round(t * 100) / 100) + ' dur=' + (Math.round(d * 100) / 100) +
+      ' rs=' + (el ? el.readyState : -1) + ' ns=' + (el ? el.networkState : -1) +
+      ' el=' + (el ? (el === audio ? 'main' : (el === bgEl ? 'bg' : '?')) : 'none') +
+      ' src=' + (el ? String(el.currentSrc || el.src || '').slice(0, 60) : '-'))
     armSeek(el, t)
     S.currentTime = t
     /* 行号按新位置重算，避免沿用拖动前的高亮行（否则要等下一次事件才纠正） */
@@ -1066,6 +1104,16 @@
   }
   bindAudioEl(audio)
   bindBackgroundSwitch()
+  /* v66：主元素登记进诊断日志（diaglog.js 按 id 找得到；这里显式 bind 一次保证不漏） */
+  try {
+    if (window.DiagLog) {
+      DiagLog.bindEl(audio, 'main')
+      DiagLog.start()
+      dlog('boot', 'build=' + ((window.BUILD_INFO && BUILD_INFO.build) || '?') +
+        ' commit=' + ((window.BUILD_INFO && BUILD_INFO.commit) || '?') +
+        ' fx=' + (window.AudioFX && AudioFX.diag ? JSON.stringify(AudioFX.diag().enabled) : 'none'))
+    }
+  } catch (e) {}
   /* v65：常驻高频时钟（200ms），进度与歌词不再依赖 4Hz 的 timeupdate */
   startClock()
 

@@ -75,6 +75,23 @@ jobs:
             exit $RC
           fi
 
+      - name: Inject build info
+        run: |
+          set -e
+          BUILD="build-${{ github.run_number }}"
+          COMMIT="$(echo '${{ github.sha }}' | cut -c1-7)"
+          AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cat > www/js/build-info.js <<EOF
+          /* v66：构建信息由 CI 覆盖写入（界面与诊断日志据此确认装机版本） */
+          window.BUILD_INFO = {
+            build: '$BUILD',
+            commit: '$COMMIT',
+            builtAt: '$AT'
+          }
+          EOF
+          echo "--- 注入后的 build-info.js ---"
+          cat www/js/build-info.js
+
       - name: Sync sources into platform
         run: npx cordova prepare ios
 

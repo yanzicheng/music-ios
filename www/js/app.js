@@ -4102,8 +4102,76 @@
     var st = fxState()
     if (!st) return
     var on = AudioFX.setEnabled(!st.enabled)
-    toast(on ? ('音效已开启：' + fxPresetName(AudioFX.state().preset)) : '音效已关闭（原声直通）')
+    if (on) {
+      /* v66（build-27）：音效要让 <audio> 进 Web Audio 图，iOS 上会削弱后台/锁屏播放。
+         这条提示是兜底策略的一部分 —— 用户有权知道"开了音效可能丢后台"，而不是撞 bug。 */
+      toast('音效已开启：后台播放可能中断，如遇停止请关闭音效')
+      try { localStorage.setItem('fxWarned.v66', '1') } catch (e) {}
+    } else {
+      toast('音效已关闭（原声直通）')
+    }
     fxRenderAll()
+    renderDiagCard()
+  }
+
+  /* ---------------- v66（build-27）：诊断与版本 ----------------
+     目的：四个真机问题靠读代码推断根因两轮都没修好，这一版让用户自己把现场带回来。
+     界面上常驻构建号/提交号（便于确认他装的确实是这一版），并提供"导出诊断日志"。 */
+  function diagInfo() {
+    var b = window.BUILD_INFO || {}
+    var n = 0
+    try { if (window.DiagLog) n = DiagLog.count() } catch (e) {}
+    return { build: b.build || 'unknown', commit: b.commit || 'unknown', entries: n }
+  }
+
+  function renderDiagCard() {
+    var d = diagInfo()
+    var ver = $('#diagVersion')
+    if (ver) ver.textContent = d.build + ' · ' + d.commit
+    var cnt = $('#diagCount')
+    if (cnt) cnt.textContent = d.entries + ' 条'
+    var vt = $('#topVersion')
+    if (vt) vt.textContent = d.build + ' · ' + String(d.commit).slice(0, 7)
+  }
+
+  function diagExport() {
+    if (!window.DiagLog) { toast('诊断模块未加载'); return }
+    renderDiagCard()
+    toast('正在导出诊断日志…')
+    DiagLog.exportAll().then(function (res) {
+      var p = (res && res.path) ? res.path : ''
+      toast(p ? ('已导出：' + p) : '已导出诊断日志')
+      /* 沙盒路径较长，同时在弹层里给一份完整路径，便于用"文件"App 找 */
+      try {
+        sheetOpen('诊断日志已导出',
+          '<div class="diag-done">' +
+          '<div class="diag-path">' + (p ? esc(p) : '（未返回路径，请查看应用沙盒 Documents/MusicPlayerData/诊断/）') + '</div>' +
+          '<div class="diag-tip">用 iOS「文件」App → 我的 iPhone → MusicPlayer → 诊断 可取出该文件，回传给开发者定位问题。</div>' +
+          '</div>')
+      } catch (e) {}
+    }, function (e) {
+      toast('导出失败：' + ((e && e.message) ? e.message : '本地服务未就绪'))
+    })
+  }
+
+  /* 首次进入提示：只在第一次弹，之后不再打扰（本地标记） */
+  function maybeFxWarn() {
+    var done = false
+    try { done = localStorage.getItem('fxWarned.v66') === '1' } catch (e) {}
+    if (done) return
+    setTimeout(function () {
+      try {
+        sheetOpen('关于音效与后台播放',
+          '<div class="diag-done">' +
+          '<div class="diag-tip">本版本<b>默认关闭音效</b>，声音直接走系统原生播放通道，后台与锁屏播放最稳。</div>' +
+          '<div class="diag-tip">在「音质与音效 → 音效」里手动开启后，声音会改由 Web Audio 处理，' +
+          '<b>此时退到后台或黑屏可能被系统中断</b>。iOS 上音频图一旦建立就无法拆除，所以关掉开关后' +
+          '<b>需要重启 App</b> 才能彻底回到原生直出通道。</div>' +
+          '<div class="diag-tip">若仍有异常，请到「音质与音效 → 诊断」点<b>导出诊断日志</b>，把文件发回来。</div>' +
+          '</div>')
+        try { localStorage.setItem('fxWarned.v66', '1') } catch (e) {}
+      } catch (e) {}
+    }, 1200)
   }
 
   function fxToggleR128() {
@@ -4631,6 +4699,8 @@
           break
         }
         case 'fx-toggle': fxToggle(); break
+        case 'diag-export': diagExport(); break
+        case 'diag-refresh': renderDiagCard(); toast('诊断计数已刷新'); break
         case 'fx-reset': fxResetAll(); break
         case 'fx-smart': fxToggleSmart(); break
         case 'fx-r128': fxToggleR128(); break
@@ -5157,6 +5227,10 @@
     renderPlayerState()
     renderPlayMode()
     renderSoundBadges()
+
+    /* v66（build-27）：版本号回显 + 首次进入的音效/后台提示 */
+    try { renderDiagCard() } catch (e4) { if (window.console) console.warn('[boot] diag: ' + e4) }
+    try { maybeFxWarn() } catch (e5) { if (window.console) console.warn('[boot] fxwarn: ' + e5) }
 
     Player.init().then(function () {
       renderPlayMode()

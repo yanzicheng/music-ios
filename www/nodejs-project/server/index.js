@@ -59,6 +59,31 @@ const MOBILE_DIR = (function () {
 const CACHE_DIR = path.join(ROOT, '缓存')
 const LOG_DIR = path.join(ROOT, '日志')
 const DOWNLOAD_DIR = path.join(ROOT, '下载')
+/* v66（build-27）：诊断导出目录。原生侧 AudioSession 事件写在同名子目录下，
+   前端点"导出诊断日志"时由这里把三份数据（前端事件流 + 服务端代理事件 + 原生回调）合并成一个文件。 */
+const DIAG_DIR = path.join(ROOT, '诊断')
+const DIAG_NATIVE_LOG = path.join(DIAG_DIR, 'native-audiosession.log')
+const DIAG_RING_MAX = 500
+const diagRing = []
+/* 只在代理请求的开始/结束各写一条，字段都是小字符串，不进音频数据路径 */
+function diagAdd(tag, msg) {
+  try {
+    diagRing.push({ t: Date.now(), tag: String(tag), msg: String(msg) })
+    const over = diagRing.length - DIAG_RING_MAX
+    if (over > 0) diagRing.splice(0, over)
+  } catch (_) {}
+}
+function diagClock (t) {
+  const d = new Date(t)
+  const p = n => String(n).padStart(2, '0')
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + '.' + String(d.getMilliseconds()).padStart(3, '0')
+}
+/* 环形缓冲导出成文本：时间为相对首条的秒数，避免前端/服务端两个时钟对不齐 */
+function diagDump() {
+  if (!diagRing.length) return '（服务端无代理事件）'
+  const t0 = diagRing[0].t
+  return diagRing.map(e => '+' + ((e.t - t0) / 1000).toFixed(3) + 's [' + e.tag + '] ' + e.msg).join('\n')
+}
 
 for (const d of [CACHE_DIR, LOG_DIR, DOWNLOAD_DIR, path.join(CACHE_DIR, '封面'), path.join(CACHE_DIR, '歌词')]) {
   // 安卓私有目录可能因权限或残留文件导致建目录失败，不能让它阻断服务启动
@@ -471,6 +496,8 @@ function proxyStream(req, res, targetUrl, px, hop) {
     Accept: '*/*',
   }
   if (req.headers.range) headers.Range = req.headers.range
+  /* v66 诊断：记下前端到底发了什么 Range。真机"快进卡住"必须能对比请求区间与服务端回的区间。 */
+  diagAdd('range', 'req ' + (req.headers.range || 'none') + ' host=' + u.host + ' path=' + String(u.pathname || '').slice(0, 60))
 
   const upstream = lib.request(u, {
     method: 'GET',
@@ -522,6 +549,7 @@ function proxyStream(req, res, targetUrl, px, hop) {
       if (upRange) h['Content-Range'] = upRange
       if (up.headers['content-length']) h['Content-Length'] = up.headers['content-length']
       res.writeHead(206, h)
+      diagAdd('range', 'resp 206(upstream) ' + (upRange || 'no-range') + ' len=' + (up.headers['content-length'] || '?'))
       if (headOnly) { try { up.resume() } catch (_) {} return res.end() }
       up.pipe(res)
       up.on('error', () => { try { res.end() } catch (_) {} })
@@ -543,6 +571,7 @@ function proxyStream(req, res, targetUrl, px, hop) {
           'Content-Type': 'text/plain; charset=utf-8',
           'Cache-Control': baseOut['Cache-Control'],
         })
+        diagAdd('range', 'resp 416 start=' + start + ' end=' + end + ' total=' + total + ' req=' + (req.headers.range || 'none'))
         return res.end()
       }
       const outLen = end - start + 1
@@ -551,6 +580,7 @@ function proxyStream(req, res, targetUrl, px, hop) {
         'Content-Length': outLen,
         'Content-Range': 'bytes ' + start + '-' + end + '/' + total,
       }))
+      diagAdd('range', 'resp 206(synth) ' + start + '-' + end + '/' + total + ' len=' + outLen)
       if (headOnly) { try { up.resume() } catch (_) {} return res.end() }
       try { log('proxy', 'range→206', start + '-' + end + '/' + total) } catch (_) {}
       let skip = start
@@ -587,6 +617,7 @@ function proxyStream(req, res, targetUrl, px, hop) {
     if (upRange) h3['Content-Range'] = upRange
     h3['Accept-Ranges'] = up.headers['accept-ranges'] || (upLen > 0 ? 'bytes' : 'none')
     res.writeHead(code, h3)
+    diagAdd('range', 'resp ' + code + '(full) len=' + (up.headers['content-length'] || '?') + ' acceptRanges=' + h3['Accept-Ranges'])
     if (headOnly) { try { up.resume() } catch (_) {} return res.end() }
     up.pipe(res)
     up.on('error', () => { try { res.end() } catch (_) {} })
@@ -1344,6 +1375,47 @@ async function handleApi(req, res, url) {
     } catch (e) {
       return sendErr(res, e, 500)
     }
+  }
+
+  /* v66（build-27）：诊断日志导出。前端把环形缓冲文本 POST 过来，这里合并
+     ①前端事件流 ②服务端代理 Range 事件 ③原生 AudioSession 日志，落一个文件到
+     <Documents>/MusicPlayerData/诊断/，返回可读路径供用户从「文件」App 取走。 */
+  if (p === '/diag/log') {
+    if (req.method !== 'POST') return sendErr(res, new Error('方法不允许'), 405)
+    const body = await readBody(req, 4 * 1024 * 1024)
+    try {
+      if (!fs.existsSync(DIAG_DIR)) fs.mkdirSync(DIAG_DIR, { recursive: true })
+    } catch (_) {}
+    let native = ''
+    try { native = fs.readFileSync(DIAG_NATIVE_LOG, 'utf8') } catch (_) { native = '（无原生日志：原生 hook 可能未注入，或本次启动未触发会话事件）' }
+    const now = new Date()
+    const stamp = now.getFullYear() + String(now.getMonth() + 1).padStart(2, '0') + String(now.getDate()).padStart(2, '0') + '-' +
+      String(now.getHours()).padStart(2, '0') + String(now.getMinutes()).padStart(2, '0') + String(now.getSeconds()).padStart(2, '0')
+    const fileName = 'diag-' + (body.build || 'build') + '-' + stamp + '.txt'
+    const filePath = path.join(DIAG_DIR, fileName)
+    const head = [
+      '=== 音乐App 诊断日志（合并导出）===',
+      '构建: ' + (body.build || '-') + '  提交: ' + (body.commit || '-') + '  导出时间: ' + diagClock(now.getTime()),
+      '前端环形缓冲条数: ' + (body.entries === undefined ? '-' : body.entries),
+      '平台: ' + process.platform + ' node ' + process.version,
+      '',
+      '===== ① 前端事件流 =====',
+      String(body.text || '（空）'),
+      '',
+      '===== ② 服务端代理 Range 事件（共 ' + diagRing.length + ' 条 / 上限 ' + DIAG_RING_MAX + '）=====',
+      diagDump(),
+      '',
+      '===== ③ 原生 AudioSession 事件 =====',
+      native,
+      '',
+    ].join('\n')
+    try {
+      fs.writeFileSync(filePath, head, 'utf8')
+    } catch (e) {
+      return sendErr(res, e, 500)
+    }
+    log('diag', '导出诊断日志', fileName, (head.length / 1024).toFixed(1) + 'KB')
+    return sendJson(res, { ok: true, path: filePath, fileName: fileName, bytes: Buffer.byteLength(head, 'utf8') })
   }
 
   if (p === '/paths') {
