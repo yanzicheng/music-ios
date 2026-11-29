@@ -21,29 +21,100 @@
 const fs = require('fs')
 const path = require('path')
 
-const MARK = 'LXAudioSessionConfigured'
+const MARK = 'LXAudioSessionV64'
 const OBJC_IMPORT = '#import <AVFoundation/AVFoundation.h>\n'
+
+/* v64：把会话配置补全成"后台播放最小完整集"
+   —— v55 只做了 setCategory(Playback) + setActive(1)，缺 mode / 采样率 / 缓冲时长，
+      也没有在"被系统打断"和"回到前台"之后重新激活。一旦 WebKit 把会话置为非激活，
+      进程随即被系统挂起，表现就是"一进后台就停"。 */
+const OBJC_HELPERS = [
+  '',
+  '/* ' + MARK + '：后台播放的最小完整 AVAudioSession 配置（CI 每次重新生成 platforms，故由 hook 注入） */',
+  'static void LXAudioSessionActivate(void) {',
+  '    NSError *lxErr = nil;',
+  '    AVAudioSession *lxSession = [AVAudioSession sharedInstance];',
+  '    [lxSession setCategory:AVAudioSessionCategoryPlayback',
+  '                      mode:AVAudioSessionModeDefault',
+  '                   options:AVAudioSessionCategoryOptionAllowBluetoothA2DP',
+  '                     error:&lxErr];',
+  '    if (lxErr) { NSLog(@"[LX] setCategory failed: %@", lxErr); }',
+  '    /* WebAudio 图固定 48kHz 输出，硬件采样率对齐后避免二次重采样；10ms 缓冲兼顾耗电与切歌响应 */',
+  '    [lxSession setPreferredSampleRate:48000.0 error:NULL];',
+  '    [lxSession setPreferredIOBufferDuration:0.010 error:NULL];',
+  '    [lxSession setActive:YES withOptions:0 error:&lxErr];',
+  '    if (lxErr) { NSLog(@"[LX] setActive failed: %@", lxErr); }',
+  '    [[UIApplication sharedApplication] beginReceivingRemoteControlEvents];',
+  '}',
+  '',
+  '/* ' + MARK + '：被打断结束、以及每次回到前台都重新激活会话，避免后台期间会话被系统收走 */',
+  'static void LXAudioSessionWatch(void) {',
+  '    static BOOL lxWatched = NO;',
+  '    if (lxWatched) { return; }',
+  '    lxWatched = YES;',
+  '    NSNotificationCenter *lxNC = [NSNotificationCenter defaultCenter];',
+  '    [lxNC addObserverForName:UIApplicationDidBecomeActiveNotification',
+  '                      object:nil',
+  '                       queue:[NSOperationQueue mainQueue]',
+  '                  usingBlock:^(NSNotification *lxNote) { LXAudioSessionActivate(); }];',
+  '    [lxNC addObserverForName:AVAudioSessionInterruptionNotification',
+  '                      object:nil',
+  '                       queue:[NSOperationQueue mainQueue]',
+  '                  usingBlock:^(NSNotification *lxNote) {',
+  '        NSNumber *lxType = [lxNote.userInfo objectForKey:AVAudioSessionInterruptionTypeKey];',
+  '        if ([lxType unsignedIntegerValue] == AVAudioSessionInterruptionTypeEnded) {',
+  '            LXAudioSessionActivate();',
+  '        }',
+  '    }];',
+  '}',
+  ''
+].join('\n')
+
 const OBJC_BODY = [
   '',
-  '    // ' + MARK + '：音乐类 App 固定 Playback 类别（忽略静音拨片、支持锁屏/后台播放）',
-  '    NSError *lxAudioErr = nil;',
-  '    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&lxAudioErr];',
-  '    [[AVAudioSession sharedInstance] setActive:YES withOptions:0 error:&lxAudioErr];',
-  '    if (lxAudioErr) { NSLog(@"[LX] AVAudioSession 配置失败: %@", lxAudioErr); }',
-  '    [[UIApplication sharedApplication] beginReceivingRemoteControlEvents];',
+  '    // ' + MARK + '：启动即激活 Playback 会话（忽略静音拨片、支持后台/锁屏播放）',
+  '    LXAudioSessionActivate();',
+  '    LXAudioSessionWatch();',
   ''
 ].join('\n')
 
 const SWIFT_IMPORT = 'import AVFoundation\n'
-const SWIFT_BODY = [
-  '        // ' + MARK + '：音乐类 App 固定 Playback 类别（忽略静音拨片、支持锁屏/后台播放）',
-  '        do {',
-  '            let session = AVAudioSession.sharedInstance()',
-  '            try session.setCategory(.playback, mode: .default, options: [])',
-  '            try session.setActive(true)',
-  '        } catch {',
-  '            NSLog("[LX] AVAudioSession 配置失败: \\(error)")',
+const SWIFT_HELPERS = [
+  '',
+  '/* ' + MARK + '：后台播放的最小完整 AVAudioSession 配置（CI 每次重新生成 platforms，故由 hook 注入） */',
+  'func LXAudioSessionActivate() {',
+  '    do {',
+  '        let lxSession = AVAudioSession.sharedInstance()',
+  '        try lxSession.setCategory(.playback, mode: .default, options: [.allowBluetoothA2DP])',
+  '        try lxSession.setPreferredSampleRate(48000)',
+  '        try lxSession.setPreferredIOBufferDuration(0.010)',
+  '        try lxSession.setActive(true)',
+  '    } catch {',
+  '        NSLog("[LX] AVAudioSession 配置失败: \\(error)")',
+  '    }',
+  '    UIApplication.shared.beginReceivingRemoteControlEvents()',
+  '}',
+  '',
+  '/* ' + MARK + '：被打断结束、以及每次回到前台都重新激活会话 */',
+  'func LXAudioSessionWatch() {',
+  '    let lxCenter = NotificationCenter.default',
+  '    lxCenter.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in',
+  '        LXAudioSessionActivate()',
+  '    }',
+  '    lxCenter.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { lxNote in',
+  '        if let lxRaw = lxNote.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,',
+  '           AVAudioSession.InterruptionType(rawValue: lxRaw) == .ended {',
+  '            LXAudioSessionActivate()',
   '        }',
+  '    }',
+  '}',
+  ''
+].join('\n')
+
+const SWIFT_BODY = [
+  '        // ' + MARK + '：启动即激活 Playback 会话（忽略静音拨片、支持后台/锁屏播放）',
+  '        LXAudioSessionActivate()',
+  '        LXAudioSessionWatch()',
   ''
 ].join('\n')
 
@@ -62,6 +133,18 @@ function walk (dir, depth, out) {
   }
 }
 
+/* 把辅助函数块插到最后一条 import 之后（文件作用域），
+   这样 AVAudioSession / UIApplication 等符号在函数体里已经有声明 */
+function insertAfterLastImport (src, block) {
+  const re = /^[ \t]*#?import[ \t][^\n]*\n/gm
+  let last = null
+  let m
+  while ((m = re.exec(src)) !== null) last = m
+  if (!last) return block + src
+  const at = last.index + last[0].length
+  return src.slice(0, at) + block + src.slice(at)
+}
+
 function patchObjc (xml) {
   let out = xml
 
@@ -76,6 +159,9 @@ function patchObjc (xml) {
       out = OBJC_IMPORT + out
     }
   }
+
+  // v64：先落辅助函数（文件作用域），再往 didFinishLaunching 里插调用
+  out = insertAfterLastImport(out, OBJC_HELPERS)
 
   // 定位 didFinishLaunchingWithOptions 的方法体起始大括号
   const re = /(-\s*\(BOOL\)\s*application:[\s\S]{0,120}?didFinishLaunchingWithOptions:[\s\S]{0,200}?\)\s*\{)/
@@ -98,6 +184,7 @@ function patchSwift (src) {
     if (idx === -1) out = SWIFT_IMPORT + out
     else out = out.slice(0, idx) + SWIFT_IMPORT + out.slice(idx)
   }
+  out = insertAfterLastImport(out, SWIFT_HELPERS)
   const re = /(didFinishLaunchingWithOptions[\s\S]{0,200}?\{\n)/
   const m = out.match(re)
   if (!m) return null

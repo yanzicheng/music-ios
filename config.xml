@@ -18,6 +18,10 @@
 
     <!-- WebView 行为：与安卓 WebView 侧保持一致（内联播放、自动播放、无回弹） -->
     <preference name="AllowInlineMediaPlayback" value="true" />
+    <!-- v64：cordova-ios 7.x 真正生效的键是 MediaTypesRequiringUserActionForPlayback（none = 允许
+         非手势 play()）。旧键 MediaPlaybackRequiresUserAction 只在 cordova-ios 5.x 生效，保留不生效但也无害。
+         显式写 none 是为了不依赖 cordova-ios 的 defaults.xml 默认值：后台切换播出元素时要靠无手势起播。 -->
+    <preference name="MediaTypesRequiringUserActionForPlayback" value="none" />
     <preference name="MediaPlaybackRequiresUserAction" value="false" />
     <preference name="DisallowOverscroll" value="true" />
     <preference name="Fullscreen" value="false" />

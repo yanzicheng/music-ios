@@ -23,6 +23,16 @@
      服务端 /api/proxy 与静态服务均返回 Allow-Origin: *，因此这里声明 anonymous 即可。 */
   audio.crossOrigin = 'anonymous'
 
+  /* v64（真机问题：一进后台就停）：音效链默认开启，母带总线默认打开，于是 App 一启动
+     主 <audio> 就被 createMediaElementSource 摘进 Web Audio 图。该挂接**不可逆**，
+     而 WKWebView 进后台会挂起/中断 AudioContext —— 主元素的声音只剩这条被挂起的图可走，
+     表现就是"切后台立刻停"。所以这里再准备一个**永不接入音频图**的直出元素：
+     进后台时把同一路流地址交给它由内核直接出声，回前台再交还给主元素（音效链原样复用）。 */
+  var bgEl = null           // 后台直出元素（懒创建）
+  var bgMode = false        // true = 当前播出方是后台直出元素
+  var bgBound = false       // 前后台事件是否已绑定
+  var liveEl = audio        // 当前真正在播、且被所有控制入口操作的元素
+
   var URL_TTL = 8 * 60 * 1000      // 与服务端 getMusicUrl 的 URL_TTL 对齐
   /* v3.19：前端兜底超时跟服务端 DEADLINE(7s) 走。旧值 6s 比服务端 15s 短太多，
      慢歌还在服务端对冲解析时前端就先判"解析超时"并切歌，这就是"歌没坏却被跳过"的根因。 */
@@ -123,6 +133,124 @@
       document.addEventListener('pointerdown', fire, true)
       document.addEventListener('touchstart', fire, true)
     } catch (e) { fxGestureBound = false }
+  }
+
+  /* ---------------- 前后台播出通道切换（v64） ----------------
+     只在"主元素已被音频图接管"时才需要切；音效关闭时主元素本来就是内核直出，
+     进后台不会受影响（这一点也是现场自查的判据：关掉音效后进后台仍有声 = WebAudio 挂起所致）。 */
+  function fxCaptured() {
+    if (!window.AudioFX || !AudioFX.isAttached) return false
+    try { return !!AudioFX.isAttached() } catch (e) { return false }
+  }
+
+  function isHidden() {
+    try { return !!(document.hidden || document.visibilityState === 'hidden') } catch (e) { return false }
+  }
+
+  /* 换元素后立刻写 currentTime 可能被内核忽略（元数据未到），落一个待补位置，
+     由 loadedmetadata 统一补一次；同一 src 复用（元数据已在）则当场写、不留待补 */
+  function armSeek(el, t) {
+    try { el.currentTime = t } catch (e) {}
+    el.__lxSeek = el.readyState >= 1 ? null : t
+  }
+
+  function ensureBgEl() {
+    if (bgEl) return bgEl
+    bgEl = new Audio()
+    bgEl.preload = 'auto'
+    bgEl.setAttribute('playsinline', 'playsinline')
+    bindAudioEl(bgEl)
+    return bgEl
+  }
+
+  /* 把当前音源与播放位置搬到目标元素（不重建音频图、不动音质/缓存逻辑）。
+     注意顺序：先停目标元素、再切 liveEl —— 否则目标元素的 pause 事件会被当成
+     "当前播出元素暂停"，瞬间把 S.playing 打成 false。 */
+  function moveSrcTo(el) {
+    var srcNow = audio.currentSrc || audio.src
+    var pos = audio.currentTime || 0
+    if (!srcNow) return null
+    try { el.pause() } catch (e) {}
+    try { el.volume = audio.volume } catch (e) {}
+    try { el.playbackRate = audio.playbackRate || 1 } catch (e) {}
+    el.src = srcNow
+    armSeek(el, pos)
+    liveEl = el
+    return el
+  }
+
+  /**
+   * 进后台：把出声通道从"被音频图接管的主元素"换成直出元素
+   * startPlaying=true 表示当前并未在播（用户从锁屏/通知栏点播放），由本函数负责起播
+   */
+  function toBackground(startPlaying) {
+    if (bgMode) return
+    if (!fxCaptured()) return
+    if (!startPlaying && !S.playing) return
+    if (!(audio.currentSrc || audio.src)) return
+    var el = moveSrcTo(ensureBgEl())
+    if (!el) { liveEl = audio; return }
+    bgMode = true
+    var pr
+    try { pr = el.play() } catch (e) { pr = null }
+    var rollback = function () {
+      /* 后台起播被策略拒绝：回滚到前台通道，绝不留下"半切"的坏状态 */
+      bgMode = false
+      liveEl = audio
+      try { el.pause() } catch (e) {}
+    }
+    if (pr && pr.then) {
+      pr.then(function () {
+        /* 直出元素接管成功后再停主元素：主元素在被图接管时本来就没有声音输出，停掉不会有可闻断点 */
+        try { if (bgMode) audio.pause() } catch (e) {}
+      }, rollback)
+    } else {
+      try { audio.pause() } catch (e) {}
+    }
+  }
+
+  /* 回前台：把播放位置带回主元素，否则会被音频图里旧的解码位置拽回去 */
+  function toForeground() {
+    if (bgMode) {
+      var el = bgEl
+      var pos = el ? (el.currentTime || 0) : 0
+      var srcNow = el ? (el.currentSrc || el.src) : ''
+      var wasPlaying = S.playing
+      bgMode = false
+      liveEl = audio
+      try { if (el) el.pause() } catch (e) {}
+      if (srcNow && srcNow !== (audio.currentSrc || audio.src)) {
+        try { audio.src = srcNow; audio.load() } catch (e) {}
+      }
+      armSeek(audio, pos)
+      ensureFx()
+      if (wasPlaying) {
+        try {
+          var pr = audio.play()
+          if (pr && pr.catch) pr.catch(function () {})
+        } catch (e) {}
+      }
+    }
+    if (window.AudioFX) { try { AudioFX.resume() } catch (e) {} }
+  }
+
+  function bindBackgroundSwitch() {
+    if (bgBound) return
+    bgBound = true
+    var onHide = function () { toBackground(false) }
+    var onShow = function () { toForeground() }
+    try {
+      document.addEventListener('visibilitychange', function () {
+        if (isHidden()) onHide(); else onShow()
+      })
+      document.addEventListener('pagehide', onHide)
+      document.addEventListener('pageshow', onShow)
+    } catch (e) {}
+    /* WKWebView 上 visibilitychange 偶发不派发，补一层 Cordova 的前后台事件 */
+    try {
+      document.addEventListener('pause', onHide, false)
+      document.addEventListener('resume', onShow, false)
+    } catch (e) {}
   }
 
   /* ---------------- 播放地址：缓存 + 并发去重 + 超时 ---------------- */
@@ -363,6 +491,9 @@
     loadToken++
     try { audio.pause() } catch (e) {}
     try { audio.removeAttribute('src'); audio.load() } catch (e) {}
+    if (bgEl) { try { bgEl.pause() } catch (e) {} try { bgEl.removeAttribute('src'); bgEl.load() } catch (e) {} }
+    bgMode = false
+    liveEl = audio
     S.index = -1
     S.playing = false
     S.loading = false
@@ -424,7 +555,7 @@
      旧实现只改 audio.src，而 src 要等解析（最长数秒）才赋值，
      这段空窗里上一首一直在唱 —— 就是"刷歌都翻到下一首了，声音还是上一首"。 */
   function silenceCurrent() {
-    try { if (!audio.paused) audio.pause() } catch (e) {}
+    try { if (!liveEl.paused) liveEl.pause() } catch (e) {}
     S.playing = false
     S.currentTime = 0
     S.duration = 0
@@ -509,13 +640,13 @@
           })
         } catch (e) {}
       }
-      audio.src = info.local ? info.url : API.proxyUrl(info.url)
-      audio.load()
+      liveEl.src = info.local ? info.url : API.proxyUrl(info.url)
+      liveEl.load()
       ensureFx()
       emit('quality', S.realQuality, 'real')
       /* v62：告知 UI 本曲是否走了本地文件，用于显示「本地无损」标识 */
       emit('local', S.localMatch)
-      return audio.play()
+      return liveEl.play()
     }).then(function (r) {
       if (r === null || token !== loadToken) return
       S.loading = false
@@ -599,15 +730,17 @@
   function toggle() {
     if (!S.queue.length) return
     if (S.index < 0) { playAt(0); return }
-    if (!audio.src) { playAt(S.index, { bypass: true }); return }
+    if (!liveEl.src) { playAt(S.index, { bypass: true }); return }
     if (S.playing) {
-      /* 有淡出时长时先淡出再暂停，避免硬切 */
-      if (window.AudioFX) AudioFX.fadeOut(function () { try { audio.pause() } catch (e) {} })
-      else audio.pause()
+      /* 有淡出时长时先淡出再暂停，避免硬切（淡出只作用于音效链上的主元素） */
+      if (liveEl === audio && window.AudioFX) AudioFX.fadeOut(function () { try { liveEl.pause() } catch (e) {} })
+      else { try { liveEl.pause() } catch (e) {} }
       return
     }
+    /* v64：后台里起播时若主元素已被音频图接管，直接走直出元素，避免"进度在走但没声" */
+    if (isHidden() && fxCaptured()) { toBackground(true); return }
     ensureFx()
-    audio.play().catch(function (e) {
+    liveEl.play().catch(function (e) {
       var name = (e && e.name) || ''
       if (/NotAllowed/i.test(name)) {
         emit('error', '请再点一次播放')
@@ -658,10 +791,10 @@
   }
 
   function seek(sec) {
-    var d = S.duration || audio.duration || 0
+    var d = S.duration || liveEl.duration || 0
     if (!d || !isFinite(d)) return
     var t = Math.max(0, Math.min(d, Number(sec) || 0))
-    try { audio.currentTime = t } catch (e) { return }
+    try { liveEl.currentTime = t } catch (e) { return }
     S.currentTime = t
     emit('progress')
   }
@@ -673,7 +806,7 @@
     emit('quality', q, 'requested')
     API.setConfig({ quality: q }).catch(function () {})
     if (!changed) return
-    if (S.index < 0 || !audio.src) return
+    if (S.index < 0 || !liveEl.src) return
     /* v55（真机问题 1）：换源会重建解码链，AudioContext 可能已进入 suspended，
        此时 MediaElementSource 的输出被内核挂起 → 有进度无声音。
        这里仍在点击手势栈内，直接 resume 一次成本最低、成功率最高。 */
@@ -682,7 +815,7 @@
     var wasPlaying = S.playing
     playAt(S.index).then(function () {
       if (pos > 0) seek(pos)
-      if (!wasPlaying) { try { audio.pause() } catch (e) {} }
+      if (!wasPlaying) { try { liveEl.pause() } catch (e) {} }
     })
   }
 
@@ -758,85 +891,108 @@
     return isFinite(n) && n > 0 ? n : 0
   }
 
-  function syncDuration() {
-    var d = audio.duration
+  function syncDuration(el) {
+    var node = el || liveEl
+    var d = node ? node.duration : NaN
     if (isFinite(d) && d > 0) { S.duration = d; return }
     var alt = songDuration(S.queue[S.index])
     S.duration = alt > 0 ? alt : 0
   }
 
-  audio.addEventListener('loadedmetadata', function () {
-    syncDuration()
-    /* 部分内核换源后会重置 playbackRate，这里按音效配置重新下发 */
-    if (window.AudioFX) { try { AudioFX.reapply() } catch (e) {} }
-    emit('progress')
-  })
-  audio.addEventListener('durationchange', function () {
-    syncDuration()
-    emit('progress')
-  })
-  audio.addEventListener('timeupdate', function () {
-    S.currentTime = audio.currentTime || 0
-    if (!S.duration) syncDuration()
-    emit('progress')
-    syncLyricIndex()
-  })
-  audio.addEventListener('play', function () {
-    S.playing = true
-    S.loading = false
-    S.booting = false
-    skipStreak = 0
-    if (window.AudioFX) { try { AudioFX.fadeIn() } catch (e) {} }
-    emit('state')
-  })
-  audio.addEventListener('pause', function () {
-    S.playing = false
-    emit('state')
-  })
-  audio.addEventListener('waiting', function () {
-    S.loading = true
-    emit('state')
-  })
-  audio.addEventListener('playing', function () {
-    S.loading = false
-    S.booting = false
-    S.playing = true
-    emit('state')
-  })
-  audio.addEventListener('canplay', function () {
-    S.loading = false
-    emit('state')
-  })
-  audio.addEventListener('seeked', function () {
-    S.currentTime = audio.currentTime || 0
-    emit('progress')
-  })
-  audio.addEventListener('ended', function () {
-    emit('ended')
-    if (S.playMode === 'single' && S.index >= 0) {
-      seek(0)
+  /* v64：同一套事件语义绑到两个元素（音效链主元素 + 后台直出元素）。
+     只有"当前播出方"的事件才允许改写状态，否则切换瞬间两个元素的事件会互相打架。 */
+  function bindAudioEl(el) {
+    el.addEventListener('loadedmetadata', function () {
+      /* 切换元素时落的待补播放位置，在这里补上（元数据到了 seek 才生效） */
+      if (el.__lxSeek != null) {
+        try { el.currentTime = el.__lxSeek } catch (e) {}
+        el.__lxSeek = null
+      }
+      if (el !== liveEl) return
+      syncDuration(el)
+      /* 部分内核换源后会重置 playbackRate，这里按音效配置重新下发 */
+      if (el === audio && window.AudioFX) { try { AudioFX.reapply() } catch (e) {} }
+      emit('progress')
+    })
+    el.addEventListener('durationchange', function () {
+      if (el !== liveEl) return
+      syncDuration(el)
+      emit('progress')
+    })
+    el.addEventListener('timeupdate', function () {
+      if (el !== liveEl) return
+      S.currentTime = el.currentTime || 0
+      if (!S.duration) syncDuration(el)
+      emit('progress')
+      syncLyricIndex()
+    })
+    el.addEventListener('play', function () {
+      if (el !== liveEl) return
+      S.playing = true
+      S.loading = false
+      S.booting = false
+      skipStreak = 0
+      if (el === audio && window.AudioFX) { try { AudioFX.fadeIn() } catch (e) {} }
       emit('state')
-      try { audio.play() } catch (e) {}
-      return
-    }
-    next()
-  })
-  audio.addEventListener('error', function () {
-    if (!audio.src) return
-    var song = S.queue[S.index]
-    var key = songKey(song)
-    failCount[key] = (failCount[key] || 0) + 1
-    S.loading = false
-    S.playing = false
-    emit('state')
-    if (failCount[key] < 2 && S.index >= 0) {
-      /* 播放地址可能已过期：绕过缓存重新解析一次 */
-      if (key) delete urlCache[key + '|' + S.quality]
-      playAt(S.index, { attempt: 1, bypass: true })
-      return
-    }
-    autoNext('音频加载失败')
-  })
+    })
+    el.addEventListener('pause', function () {
+      if (el !== liveEl) return
+      S.playing = false
+      emit('state')
+    })
+    el.addEventListener('waiting', function () {
+      if (el !== liveEl) return
+      S.loading = true
+      emit('state')
+    })
+    el.addEventListener('playing', function () {
+      if (el !== liveEl) return
+      S.loading = false
+      S.booting = false
+      S.playing = true
+      emit('state')
+    })
+    el.addEventListener('canplay', function () {
+      if (el !== liveEl) return
+      S.loading = false
+      emit('state')
+    })
+    el.addEventListener('seeked', function () {
+      if (el !== liveEl) return
+      S.currentTime = el.currentTime || 0
+      emit('progress')
+    })
+    el.addEventListener('ended', function () {
+      if (el !== liveEl) return
+      emit('ended')
+      if (S.playMode === 'single' && S.index >= 0) {
+        seek(0)
+        emit('state')
+        try { el.play() } catch (e) {}
+        return
+      }
+      next()
+    })
+    el.addEventListener('error', function () {
+      if (el !== liveEl) return
+      if (!el.src) return
+      var song = S.queue[S.index]
+      var key = songKey(song)
+      failCount[key] = (failCount[key] || 0) + 1
+      S.loading = false
+      S.playing = false
+      emit('state')
+      if (failCount[key] < 2 && S.index >= 0) {
+        /* 播放地址可能已过期：绕过缓存重新解析一次 */
+        if (key) delete urlCache[key + '|' + S.quality]
+        playAt(S.index, { attempt: 1, bypass: true })
+        return
+      }
+      autoNext('音频加载失败')
+    })
+  }
+  bindAudioEl(audio)
+  bindBackgroundSwitch()
 
   window.Player = {
     on: on,
@@ -846,6 +1002,8 @@
     get state() { return S },
     get current() { return S.queue[S.index] || null },
     get audio() { return audio },
+    /* v64：当前真正在播的元素（前台=音效链主元素 audio，后台=直出元素），UI 取进度只看这个 */
+    get el() { return liveEl },
     setQueue: setQueue,
     playList: playList,
     warm: warm,

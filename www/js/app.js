@@ -3012,7 +3012,7 @@
     var pl = $('#player')
     var onPlayer = !!(pl && pl.classList.contains('open'))
     if (!onPlayer && !onSwipe) return
-    var a = Player.audio
+    var a = Player.el || Player.audio
     if (!a || a.paused || !isFinite(a.currentTime)) return
     if (onPlayer) syncKaraoke(Player.state, a.currentTime)
     /* v5.7：翻页动画期间不推进逐字跟唱——纸页正在转，歌词被盖住看不见，

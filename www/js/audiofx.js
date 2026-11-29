@@ -1885,6 +1885,8 @@
     isBypassed: function () { return bypassed },
     reapply: apply,
     isReady: function () { return attached && !!ctx && ctx.state === 'running' },
+    /* v64：主元素是否已被 createMediaElementSource 接管（该挂接不可逆，进后台必须改走直出元素） */
+    isAttached: function () { return !!attached },
     ctxState: function () { return ctx ? ctx.state : 'none' },
     resume: resume,
     resetMeter: resetMeter,
