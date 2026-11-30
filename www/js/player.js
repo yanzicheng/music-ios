@@ -28,10 +28,23 @@
      而 WKWebView 进后台会挂起/中断 AudioContext —— 主元素的声音只剩这条被挂起的图可走，
      表现就是"切后台立刻停"。所以这里再准备一个**永不接入音频图**的直出元素：
      进后台时把同一路流地址交给它由内核直接出声，回前台再交还给主元素（音效链原样复用）。 */
-  var bgEl = null           // 后台直出元素（懒创建）
+  var bgEl = null           // 后台直出元素（懒创建；仅原生接管不可用时的旧通道）
   var bgMode = false        // true = 当前播出方是后台直出元素
   var bgBound = false       // 前后台事件是否已绑定
   var liveEl = audio        // 当前真正在播、且被所有控制入口操作的元素
+
+  /* v68（build-29）：原生后台接管相关状态。
+     nativeMode    = true 表示此刻由原生 AVPlayer（LXBGPlayer）出声，网页层静音待命，
+                     此时网页元素的 pause/play 事件一律不许改写播放状态
+     nativeHandoff = true 表示正处于"原生接管中 / 交接中"，
+                     供 app.js 的回前台自愈判断，避免它和后端的交接抢着 play */
+  var nativeMode = false
+  var nativeHandoff = false
+  var handoffToken = 0
+  var curNativeUrl = ''     // 当前曲目交给原生的绝对地址（与 liveEl.src 同一路流）
+  var curNativeFallback = ''  // 主地址不可用时原生回退的原始直链
+  var lastArmAt = 0
+  var ARM_MS = 1500
 
   /* v66（build-27 可观测）：真机诊断埋点统一入口。
      日志对象由 diaglog.js 提供（环形缓冲 500 条），缺失时静默降级，绝不影响播放。 */
@@ -161,6 +174,353 @@
     try { return !!(document.hidden || document.visibilityState === 'hidden') } catch (e) { return false }
   }
 
+  /* ---------------- v68（build-29）：原生接管（LXBGPlayer） ----------------
+     真实原因：iOS 在 App 退到后台/锁屏后会把 WKWebView 的 WebContent 进程挂起，
+     进程一冻，<audio> 与 WebAudio 就一起停止解码 —— AVAudioSession 设成 Playback
+     只解决"允许出声"，解决不了"没人解码"。所以后台必须换成原生 AVPlayer：
+     同一个音频地址（仍走本地 127.0.0.1 代理，Range 由 nodejs-mobile 服务端处理）、
+     同一个播放进度，由原生进程接着播；回前台再交还网页层，音效与歌词回到原链路。 */
+  function nativeApi() {
+    return window.NativeBG || null
+  }
+
+  function nativeReady() {
+    var n = nativeApi()
+    return !!(n && n.available)
+  }
+
+  function nativeMetaOf(song) {
+    var out = { title: '未知歌曲', artist: '', album: '', artwork: '' }
+    if (!song) return out
+    out.title = song.name || '未知歌曲'
+    out.artist = song.singer || ''
+    out.album = song.albumName || ''
+    try { out.artwork = song.img ? API.mediaUrl(song.img, 800) : '' } catch (e) { out.artwork = '' }
+    return out
+  }
+
+  /* 下一首索引（供原生后台自动接歌）：单曲循环=自己，随机=随机，列表=下一个 */
+  function peekNextIndex() {
+    var n = S.queue.length
+    if (!n) return -1
+    if (S.playMode === 'single') return S.index
+    if (S.playMode === 'shuffle') {
+      try { return randomIndex() } catch (e) { return clampIndex(S.index + 1) }
+    }
+    return clampIndex(S.index + 1)
+  }
+
+  /* 原生"下一首"载荷：只在该曲地址已缓存时提供，绝不为锁屏信息去触发一次解析 */
+  function nativeNextPayload() {
+    var song = S.queue[S.index]
+    if (!song || S.index < 0) return null
+    var ni = peekNextIndex()
+    if (ni < 0) return null
+    if (ni === S.index) {
+      if (!curNativeUrl) return null
+      var m0 = nativeMetaOf(song)
+      return { url: curNativeUrl, fallbackUrl: curNativeFallback, title: m0.title, artist: m0.artist, album: m0.album, artwork: m0.artwork }
+    }
+    var ns = S.queue[ni]
+    if (!ns) return null
+    var hit = cacheGet(songKey(ns) + '|' + S.quality)
+    if (!hit || !hit.url) return null
+    var local = !!(hit.info && hit.info.local)
+    var u = local ? hit.url : API.proxyUrl(hit.url)
+    if (!u) return null
+    var m1 = nativeMetaOf(ns)
+    return { url: u, fallbackUrl: local ? '' : hit.url, title: m1.title, artist: m1.artist, album: m1.album, artwork: m1.artwork }
+  }
+
+  function buildNativeState(playingOverride) {
+    var song = S.queue[S.index]
+    if (!song || !curNativeUrl) return null
+    var pos
+    if (nativeMode) {
+      var na = nativeApi()
+      pos = (na && na.estimatedPosition) ? na.estimatedPosition() : S.currentTime
+    } else {
+      pos = audibleTime()
+    }
+    if (!isFinite(pos) || pos < 0) pos = 0
+    return {
+      url: curNativeUrl,
+      fallbackUrl: curNativeFallback,
+      position: pos,
+      playing: (playingOverride == null) ? (S.playing ? 1 : 0) : (playingOverride ? 1 : 0),
+      duration: S.duration || 0,
+      meta: nativeMetaOf(song),
+      next: nativeNextPayload(),
+    }
+  }
+
+  /* 前台播放期间定期预约（1.5s 一次）。原生在 willResignActive 里可能抢在 JS 之前起播，
+     靠这份预约就能接上；等网页层 hide 事件时进程可能已被挂起，来不及再说。 */
+  function armNative(force) {
+    if (!nativeReady() || nativeMode) return
+    var now = Date.now()
+    if (!force && now - lastArmAt < ARM_MS) return
+    lastArmAt = now
+    var st = buildNativeState(null)
+    if (!st) return
+    try { nativeApi().arm(st) } catch (e) {}
+  }
+
+  /* 交出声音给原生：网页元素立刻闭麦（nativeMode=true 时它的 pause 事件不改写播放状态） */
+  function startNative(startPlaying) {
+    if (!nativeReady() || nativeMode) return false
+    var st = buildNativeState(startPlaying ? true : null)
+    if (!st) { dlog('bg:native', 'skip=no-state'); return false }
+    if (startPlaying) st.playing = 1
+    nativeHandoff = true
+    var ok = false
+    try { ok = nativeApi().start(st) } catch (e) { ok = false }
+    if (!ok) { nativeHandoff = false; dlog('bg:native', 'fail=start'); return false }
+    nativeMode = true
+    try { if (!audio.paused) audio.pause() } catch (e) {}
+    try { if (bgEl && !bgEl.paused) bgEl.pause() } catch (e) {}
+    dlog('bg:native', 'start pos=' + (Math.round(st.position * 100) / 100) +
+      ' playing=' + st.playing + ' dur=' + (Math.round((st.duration || 0) * 100) / 100) +
+      ' next=' + (st.next ? 1 : 0) + ' src=' + String(st.url).slice(-56))
+    dsnap('native-start')
+    return true
+  }
+
+  /* 原生接管期间用户要播新歌：先把原生收掉，避免两路同时出声 */
+  function takeOverWeb() {
+    if (!nativeMode) return
+    nativeMode = false
+    nativeHandoff = false
+    handoffToken++
+    try { nativeApi().leave(function () {}) } catch (e) {}
+    dlog('bg:native', 'takeover=web')
+  }
+
+  /* 网页层自恢复（原生没真正接手时的兜底路径） */
+  function resumeWebChain() {
+    bgMode = false
+    liveEl = audio
+    try { if (bgEl && !bgEl.paused) bgEl.pause() } catch (e) {}
+    ensureFx()
+    if (S.playing && audio.paused && (audio.currentSrc || audio.src)) {
+      try {
+        var pr0 = audio.play()
+        if (pr0 && pr0.catch) pr0.catch(function (e) { dlog('play:reject', 'resume-web ' + ((e && e.name) || 'unknown')) })
+      } catch (e) {}
+    }
+    S.currentTime = audibleTime()
+    emit('progress')
+    syncLyricIndex()
+    emit('state')
+  }
+
+  function nativeAdvanceIndex(adv) {
+    var n = S.queue.length
+    if (!n || adv <= 0) return S.index
+    var idx = S.index
+    for (var i = 0; i < adv; i++) {
+      if (S.playMode === 'single') continue
+      idx = (S.playMode === 'shuffle') ? randomIndex() : clampIndex(idx + 1)
+    }
+    return idx
+  }
+
+  /* 回前台交还：位置、播放状态、后台自动接了几首都以原生回报为准，网页层按这个位置续播，
+     绝不从 0 或旧位置起，因此进度不跳变 */
+  function restoreWebFromNative(res) {
+    var pos = Number(res.position) || 0
+    var playing = !!Number(res.playing)
+    var adv = Number(res.advanced) || 0
+    var ended = !!Number(res.ended)
+    nativeMode = false
+    bgMode = false
+    liveEl = audio
+    try { if (bgEl && !bgEl.paused) bgEl.pause() } catch (e) {}
+    dlog('bg:native', 'leave pos=' + (Math.round(pos * 100) / 100) + ' playing=' + (playing ? 1 : 0) +
+      ' adv=' + adv + ' ended=' + (ended ? 1 : 0))
+    dsnap('native-leave')
+    S.playing = playing
+    /* 后台里被锁屏/耳机按了暂停：把"最近一次状态变化"记成现在，
+       免得回前台的自动续播逻辑把用户主动暂停的那一下又播回去 */
+    if (!playing) { S.lastToggleAt = Date.now() }
+
+    if (adv > 0) {
+      var idx = nativeAdvanceIndex(adv)
+      dlog('bg:native', 'advance to=' + idx + ' startAt=' + (Math.round(pos * 100) / 100))
+      playAt(idx, { startAt: pos > 0 ? pos : 0, autoplay: playing && !ended })
+      return
+    }
+    if (!(audio.currentSrc || audio.src)) { emit('state'); return }
+
+    /* 后台已经放完、而原生手里没有下一首地址（没 advanced）：按"放完了"处理，
+       回前台直接接下一首，别让用户看到停在结尾的进度条 */
+    var durNow = Number(res.duration) || S.duration || 0
+    if (!playing && !ended && durNow > 0 && pos >= durNow - 0.6 && S.queue.length > 1) {
+      dlog('bg:native', 'at-end -> next')
+      next()
+      return
+    }
+
+    seekGuard.target = pos
+    seekGuard.until = Date.now() + 1500
+    armSeek(audio, pos)
+    S.currentTime = pos
+    S.lyricIndex = -1
+    ensureFx()
+    emit('progress')
+    syncLyricIndex()
+
+    if (ended) {
+      emit('state')
+      dlog('bg:native', 'ended -> next')
+      next()
+      return
+    }
+    if (playing) {
+      try {
+        var pr = audio.play()
+        if (pr && pr.catch) pr.catch(function (e) { dlog('play:reject', 'fg-resume ' + ((e && e.name) || 'unknown')) })
+      } catch (e) {}
+    } else {
+      try { audio.pause() } catch (e) {}
+    }
+    emit('state')
+  }
+
+  /* 把声音从原生交还网页层。桥接层的 leave() 是同步发起（内部立刻 stop），
+     权威位置通过 'leave' 事件回灌；事件丢了就退回桥接层快照，绝不让网页一直静音 */
+  var pendingLeaveTok = 0
+  function handBackFromNative() {
+    var api = nativeApi()
+    if (!api || typeof api.leave !== 'function') {
+      nativeMode = false
+      nativeHandoff = false
+      resumeWebChain()
+      return false
+    }
+    var tok = ++handoffToken
+    pendingLeaveTok = tok
+    var r = null
+    try { r = api.leave() } catch (e) { r = null }
+    if (r === null || r === false) {
+      /* 原生其实没在接管（例如起播被拦下）：网页层原地续上，位置不变 */
+      nativeMode = false
+      nativeHandoff = false
+      dlog('bg:native', 'leave=noop')
+      resumeWebChain()
+      return false
+    }
+    setTimeout(function () {
+      if (tok !== handoffToken || tok !== pendingLeaveTok) return
+      pendingLeaveTok = 0
+      var snap = null
+      try { snap = api.status() } catch (e) { snap = null }
+      dlog('bg:native', 'leave=timeout snap=' + (snap ? 1 : 0))
+      dsnap('native-leave-timeout')
+      nativeMode = false
+      nativeHandoff = false
+      if (snap && !snap.active) {
+        restoreWebFromNative({
+          position: snap.position,
+          duration: snap.duration,
+          playing: snap.playing,
+          advanced: snap.advanced,
+        })
+      } else {
+        resumeWebChain()
+      }
+    }, 1200)
+    return true
+  }
+
+  /* 原生事件回灌：锁屏/耳机按键、原生 tick 进度、后台自动接歌都以这里为准 */
+  var nativeEventsBound = false
+  function bindNativeEvents() {
+    if (nativeEventsBound) return
+    var api = nativeApi()
+    if (!api || typeof api.on !== 'function') return
+    nativeEventsBound = true
+    api.on(function (ev) {
+      if (!ev || !ev.type) return
+      var t = ev.type
+      if (t === 'started') {
+        nativeMode = true
+        nativeHandoff = true
+        try { if (!audio.paused) audio.pause() } catch (e) {}
+        dlog('bg:native', 'evt=started from=' + (ev.from || '-') +
+          ' pos=' + (Math.round((Number(ev.position) || 0) * 100) / 100))
+        return
+      }
+      /* 原生交还完成：位置/播放状态/后台自动接歌次数都以此为准 */
+      if (t === 'leave') {
+        if (!nativeMode && !nativeHandoff) return
+        pendingLeaveTok = 0
+        dlog('bg:native', 'evt=leave pos=' + (Math.round((Number(ev.position) || 0) * 100) / 100) +
+          ' playing=' + (ev.playing ? 1 : 0) + ' adv=' + (Number(ev.advanced) || 0))
+        restoreWebFromNative({
+          position: ev.position,
+          duration: ev.duration,
+          playing: ev.playing,
+          advanced: ev.advanced,
+        })
+        return
+      }
+      if (t === 'state') {
+        if (!nativeMode) return
+        S.playing = !!ev.playing
+        emit('state')
+        return
+      }
+      if (t === 'tick') {
+        if (!nativeMode) return
+        var p = Number(ev.position)
+        if (isFinite(p) && p >= 0) {
+          S.currentTime = p
+          if (Number(ev.duration) > 0) S.duration = Number(ev.duration)
+          emit('progress')
+          syncLyricIndex()
+        }
+        return
+      }
+      if (t === 'advanced') {
+        dlog('bg:native', 'evt=advanced idx=' + (Number(ev.index) || 0) + ' title=' + (ev.title || ''))
+        return
+      }
+      if (t === 'ended') {
+        S.playing = false
+        dlog('bg:native', 'evt=ended')
+        emit('state')
+        return
+      }
+      if (t === 'remote') {
+        /* 锁屏/耳机按键：同步网页状态，并把 lastToggleAt 刷新成"用户刚刚操作过"，
+           回前台自愈就不会把它误判成系统掐断再 play 一次 */
+        S.lastToggleAt = Date.now()
+        dlog('bg:native', 'evt=remote ' + (ev.action || '-') + ' pos=' +
+          (Math.round((Number(ev.position) || 0) * 100) / 100))
+        if (ev.action === 'play') { S.playing = true; emit('state') }
+        else if (ev.action === 'pause') { S.playing = false; emit('state') }
+        else if (ev.action === 'seek') {
+          var sp = Number(ev.position)
+          if (isFinite(sp) && sp >= 0) { S.currentTime = sp; emit('progress'); syncLyricIndex() }
+        }
+        return
+      }
+      if (t === 'error') {
+        dlog('bg:native', 'evt=error ' + (ev.message || '-'))
+        dsnap('native-error')
+        if (nativeMode && S.playing) {
+          /* 原生起播失败：把声音尽量还给网页层，至少不会整段静音 */
+          nativeMode = false
+          nativeHandoff = false
+          handoffToken++
+          try { nativeApi().leave(function () {}) } catch (e) {}
+          resumeWebChain()
+        }
+      }
+    })
+  }
+
   /* 换元素后立刻写 currentTime 可能被内核忽略（元数据未到），落一个待补位置，
      由 loadedmetadata 统一补一次；同一 src 复用（元数据已在）则当场写、不留待补 */
   function armSeek(el, t) {
@@ -187,8 +547,14 @@
     return liveEl
   }
 
-  /* 权威播放时间（秒）：只信真正出声元素的 currentTime，不回落到"可能过期"的状态缓存 */
+  /* 权威播放时间（秒）：只信真正出声元素的 currentTime，不回落到"可能过期"的状态缓存。
+     原生接管期出声方是 AVPlayer，位置由原生 0.5s 上报 + 线性外推得到 */
   function audibleTime() {
+    if (nativeMode) {
+      var na = nativeApi()
+      var np = (na && na.estimatedPosition) ? na.estimatedPosition() : NaN
+      if (isFinite(np) && np >= 0) return np
+    }
     var el = audibleEl()
     var t = el ? el.currentTime : NaN
     if (isFinite(t) && t >= 0) return t
@@ -201,6 +567,24 @@
      这里起一个独立 200ms 时钟直接读出声元素的 currentTime：刷新进度 + 推进歌词行，
      timeupdate 退化为兜底（元素事件缺失时仍能保证状态不冻住）。 */
   function clockTick() {
+    /* 桥接层晚于本文件加载时，这里补一次事件绑定（绑定后只剩一个布尔判断） */
+    if (!nativeEventsBound) bindNativeEvents()
+    /* 原生接管期：网页元素已闭麦，进度与歌词一律以原生位置为准 */
+    if (nativeMode) {
+      var na = nativeApi()
+      var nt = (na && na.estimatedPosition) ? na.estimatedPosition() : NaN
+      if (isFinite(nt) && nt >= 0) {
+        lastClockAt = Date.now()
+        var prevN = S.currentTime
+        S.currentTime = nt
+        if (Math.abs(nt - prevN) >= 0.2) emit('progress')
+        syncLyricIndex()
+      }
+      return
+    }
+    /* 前台在播时把"播到哪 + 下一首"预约给原生，进后台原生能立刻接上（不等网页层 hide） */
+    if (S.playing && !isHidden() && nativeReady()) armNative(false)
+
     var el = audibleEl()
     if (!el) return
     var t = el.currentTime
@@ -218,6 +602,9 @@
 
   function startClock() {
     if (clockTimer) return
+    /* v68：桥接层可能比 player.js 晚加载（nativebg.js 在 index.html 里排在后面），
+       这里先尝试绑定原生事件，绑不上由 clockTick 每 200ms 重试一次 */
+    bindNativeEvents()
     try { clockTimer = setInterval(clockTick, 200) } catch (e) { clockTimer = 0 }
     clockTick()
   }
@@ -243,6 +630,15 @@
    * startPlaying=true 表示当前并未在播（用户从锁屏/通知栏点播放），由本函数负责起播
    */
   function toBackground(startPlaying) {
+    /* v68：优先走原生接管（WKWebView 进程进后台会被挂起，直出元素同样会被冻住） */
+    if (nativeReady()) {
+      if (nativeMode) { dlog('bg:native', 'skip=already-native'); return }
+      if (!nativeMode) {
+        if (!startPlaying && !S.playing) { dlog('bg:native', 'skip=not-playing'); return }
+        if (startNative(!!startPlaying)) return
+        dlog('bg:native', 'fallback=bgEl')
+      }
+    }
     if (bgMode) { dlog('bg:switch', 'skip=already-bg'); return }
     /* v66 兜底后音效默认关闭，"主元素没被音频图接管"就不再需要切通道；
        跳过原因也记日志：真机上一眼能看出本次走的是直出还是压根没切 */
@@ -281,6 +677,37 @@
 
   /* 回前台：把播放位置带回主元素，否则会被音频图里旧的解码位置拽回去 */
   function toForeground() {
+    /* v68：原生接管走的交接通道 —— 位置/状态/自动接歌次数都以原生回报为准 */
+    if (nativeReady()) {
+      if (nativeMode || nativeHandoff) { handBackFromNative(); return }
+      /* 网页侧可能因为后台被挂起，并不知道原生已经在放（willResignActive 抢在 JS 之前起播）：
+         这里先向原生要一次权威状态，真的在放就立刻走交还，避免原生与网页双路出声 */
+      var napi = nativeApi()
+      if (napi && typeof napi.refresh === 'function') {
+        /* 回调是异步的（cordova.exec 跨桥），发起成功就直接返回，
+           后续由回调按原生真实状态决定"交还"还是"原地不动" */
+        var asked = napi.refresh(function (active) {
+          if (!active) {
+            if (window.AudioFX) { try { AudioFX.resume() } catch (e) {} }
+            if (bgMode) resumeWebChain()
+            return
+          }
+          nativeMode = true
+          nativeHandoff = true
+          handoffToken++
+          try { if (!audio.paused) audio.pause() } catch (e) {}
+          try { if (bgEl && !bgEl.paused) bgEl.pause() } catch (e) {}
+          dlog('bg:native', 'fg-detect active=1 -> handback')
+          handBackFromNative()
+        })
+        if (asked) return
+      }
+      if (!bgMode) {
+        /* 原生从未接手但已就绪：只需把音效链唤醒并把状态对齐（不重置进度） */
+        if (window.AudioFX) { try { AudioFX.resume() } catch (e) {} }
+        return
+      }
+    }
     if (bgMode) {
       var el = bgEl
       var pos = el ? (el.currentTime || 0) : 0
@@ -576,6 +1003,15 @@
   /* ---------------- 播放控制 ---------------- */
   function cleanup() {
     loadToken++
+    /* v68：清队列时把原生后台播放一起收掉，否则退后台会"凭空"继续出声 */
+    if (nativeReady()) {
+      nativeMode = false
+      nativeHandoff = false
+      handoffToken++
+      try { nativeApi().stop() } catch (e) {}
+    }
+    curNativeUrl = ''
+    curNativeFallback = ''
     try { audio.pause() } catch (e) {}
     try { audio.removeAttribute('src'); audio.load() } catch (e) {}
     if (bgEl) { try { bgEl.pause() } catch (e) {} try { bgEl.removeAttribute('src'); bgEl.load() } catch (e) {} }
@@ -597,6 +1033,9 @@
 
   function markSongStart(idx) {
     S.index = idx
+    /* 换歌期间原生预约作废，等新地址就绪后再重新预约，避免原生拿旧歌地址起播 */
+    curNativeUrl = ''
+    curNativeFallback = ''
     S.loading = true
     S.booting = true
     S.error = ''
@@ -676,6 +1115,8 @@
   function playAt(i, opts) {
     opts = opts || {}
     if (!S.queue.length) return Promise.resolve()
+    /* v68：用户在前台要播新歌 → 先把原生后台播放收掉，避免两路同时出声 */
+    takeOverWeb()
     var idx = clampIndex(i)
     var song = S.queue[idx]
     var token = ++loadToken
@@ -727,12 +1168,36 @@
           })
         } catch (e) {}
       }
-      liveEl.src = info.local ? info.url : API.proxyUrl(info.url)
+      var playUrl = info.local ? info.url : API.proxyUrl(info.url)
+      /* 原生接管用的地址与网页层完全同一路（本地代理同样走 Range），进度才对得上 */
+      curNativeUrl = playUrl || ''
+      curNativeFallback = info.local ? '' : (info.url || '')
+      liveEl.src = playUrl
       liveEl.load()
+      /* 回前台交接：原生可能已经把这歌唱到中段，按 startAt 落位，进度不跳变 */
+      if (Number(opts.startAt) > 0) {
+        seekGuard.target = Number(opts.startAt)
+        seekGuard.until = Date.now() + 1500
+        armSeek(liveEl, Number(opts.startAt))
+        S.currentTime = Number(opts.startAt)
+        emit('progress')
+      }
       ensureFx()
       emit('quality', S.realQuality, 'real')
       /* v62：告知 UI 本曲是否走了本地文件，用于显示「本地无损」标识 */
       emit('local', S.localMatch)
+      if (opts.autoplay === false) {
+        S.loading = false
+        S.booting = false
+        S.playing = false
+        try { liveEl.pause() } catch (e) {}
+        emit('state')
+        emit('song')
+        setMediaSession(song)
+        armNative(true)
+        warmNext()
+        return null
+      }
       return liveEl.play()
     }).then(function (r) {
       if (r === null || token !== loadToken) return
@@ -745,6 +1210,9 @@
       emit('song')
       API.historyAdd(song).catch(function () {})
       setMediaSession(song)
+      /* 一开始播就把位置预约给原生：真机上 willResignActive 可能抢在 JS 之前触发，
+         只靠 hide 事件再传可能已经晚了（进程已被挂起） */
+      armNative(true)
       warmNext()
     }).catch(function (e) {
       if (token !== loadToken) return
@@ -820,6 +1288,20 @@
        只有前者才自动续播，绝不覆盖用户的暂停意图。 */
     S.lastToggleAt = Date.now()
     if (!S.queue.length) return
+    /* v68：原生接管期，播/停直接下发给 AVPlayer（网页元素已闭麦，动它没用） */
+    if (nativeMode) {
+      var napi = nativeApi()
+      if (S.playing) {
+        try { napi.pause() } catch (e) {}
+        S.playing = false
+      } else {
+        try { napi.resume() } catch (e) {}
+        S.playing = true
+      }
+      dlog('toggle', 'native playing=' + (S.playing ? 1 : 0))
+      emit('state')
+      return
+    }
     if (S.index < 0) { playAt(0); return }
     if (!liveEl.src) { playAt(S.index, { bypass: true }); return }
     if (S.playing) {
@@ -898,6 +1380,16 @@
     var d = S.duration || (el && el.duration) || 0
     if (!d || !isFinite(d)) return
     var t = Math.max(0, Math.min(d, Number(sec) || 0))
+    /* v68：原生接管期，拖动必须下发给 AVPlayer 才真的动，网页元素此时不说话 */
+    if (nativeMode) {
+      try { nativeApi().seek(t) } catch (e) {}
+      S.currentTime = t
+      S.lyricIndex = -1
+      dlog('seek', 'native to=' + (Math.round(t * 100) / 100) + ' dur=' + (Math.round(d * 100) / 100))
+      emit('progress')
+      syncLyricIndex()
+      return
+    }
     /* v65（拖动快进卡顿）：seek 保护窗口。松手后内核要重新发 Range 请求再解码，
        这段等待里 timeupdate / currentTime 仍会报旧位置；不拦住的话进度条会被拽回去、
        歌词也按旧位置重算 —— 观感就是"拖了没反应/又弹回来"。只在元素未就绪时走 armSeek 补位，
@@ -1209,6 +1701,20 @@
       return API.localFind('', '', { refresh: true }).then(function () { return true }, function () { return false })
     },
     clear: cleanup,
+    /* v68：原生后台接管的自检口子（真机排查用，不影响播放） */
+    nativeInfo: function () {
+      var api = nativeApi()
+      return {
+        available: nativeReady(),
+        mode: nativeMode,
+        handoff: nativeHandoff,
+        url: curNativeUrl ? String(curNativeUrl).slice(-64) : '',
+        local: !curNativeFallback,
+        status: api && api.status ? api.status() : null
+      }
+    },
+    armNative: function () { armNative(true) },
+    handBackNative: function () { return handBackFromNative() },
     init: function () {
       bindFxGesture()
       try {

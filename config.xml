@@ -68,4 +68,7 @@
     <hook type="after_prepare" src="hooks/ios-plist-patch.js" />
     <!-- v55：把 AVAudioSession 设成 Playback（忽略静音拨片 + 后台播放），修「看着在放但没声音」 -->
     <hook type="after_prepare" src="hooks/ios-avsession-patch.js" />
+    <!-- v68（build-29）：注入 LXBGPlayer 原生插件。进后台/锁屏由原生 AVPlayer 用同一音频地址
+         与同一进度接着播（WKWebView 的后台进程挂起不再影响出声），回前台交还网页层 -->
+    <hook type="after_prepare" src="hooks/ios-native-bgplayer.js" />
 </widget>

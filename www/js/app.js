@@ -5283,6 +5283,12 @@
     if (!hiddenPlaying) return
     if (Date.now() - hiddenAt < 800) return
     if (st.playing) return
+    /* v68：原生接管期间（含回前台交接的瞬间）由原生层负责交还与续播，
+       网页层不要按"看起来暂停了"再去 toggle，否则会把用户在锁屏按下的暂停又播回来 */
+    try {
+      var ni = Player.nativeInfo ? Player.nativeInfo() : null
+      if (ni && (ni.mode || (ni.status && ni.status.active))) return
+    } catch (e) {}
     var lastToggle = st.lastToggleAt || 0
     if (lastToggle >= hiddenAt) return
     var el = Player.audibleEl
